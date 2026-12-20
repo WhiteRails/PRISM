@@ -2,12 +2,16 @@
 
 import asyncio
 import numpy as np
+import pytest
 
 from prism import (
     AsyncPrismMesh,
+    BilinearIntentRouter,
     FractalHolon,
     FractalJEPANetwork,
+    SIGReg,
     SimHashLSH,
+    cosine_sim,
     generate_sample,
     l2_normalize,
 )
@@ -178,3 +182,139 @@ def test_async_p2p_mesh_timeout_and_live_migration():
     assert mesh.live_migrations >= 1
     assert not r_after["early_exit"]
     assert r_after["nodes_visited"] >= r_before["nodes_visited"]
+
+
+def test_ema_teacher_tracks_slowly():
+    net, rng = _train_network(anchored=True, enable_hebbian=False, steps=200)
+    root = net.holons["H0_root"]
+    s_in, _ = generate_sample(rng, net.dim, net.macro_slice, net.prism, "simple")
+    s_student, _, _ = root.forward_local(s_in)
+    s_teacher = root.forward_teacher(s_in)
+    # EMA teacher tracks student closely without being bit-identical
+    diff = float(np.linalg.norm(s_student - s_teacher))
+    assert 0.0 < diff < 0.5
+
+
+def test_centered_prototype_objective_patch_ce():
+    rng = np.random.default_rng(2026)
+    net = FractalJEPANetwork(
+        dim=24,
+        n_bands=4,
+        band_dim=4,
+        anchored=True,
+        objective="patch_ce",
+        seed=42,
+    )
+    for _ in range(700):
+        comp = rng.choice(["simple", "medium", "complex"], p=[0.4, 0.35, 0.25])
+        s_in, s_true = generate_sample(rng, net.dim, net.macro_slice, net.prism, comp)
+        net.observe(s_in, s_true, enable_hebbian_migration=True)
+
+    root = net.holons["H0_root"]
+    assert root.proto_head is not None
+    assert float(np.linalg.norm(root.proto_head.center)) > 0.0
+    assert np.isfinite(root.last_proto_ce)
+
+    e_root, e_final = [], []
+    for _ in range(25):
+        s_in, s_true = generate_sample(rng, net.dim, net.macro_slice, net.prism, "complex")
+        res = net.infer(s_in, s_true, train_local=False)
+        e_root.append(res["energy_root"])
+        e_final.append(res["energy"])
+    assert np.mean(e_final) < 0.70 * np.mean(e_root)
+
+
+def test_visible_context_preservation_and_protocol_signature():
+    net, rng = _train_network(anchored=True, enable_hebbian=False, steps=400)
+    h1 = net.holons["H1_band0_p0"]
+    s_in, _ = generate_sample(rng, net.dim, net.macro_slice, net.prism, "medium")
+    s_out, _, _ = h1.forward_local(s_in)
+    ms, me = net.macro_slice
+    # Dual loss with context_weight=0.5 keeps visible trunk coordinates intact
+    trunk_drift = float(np.mean((s_out[ms:me] - s_in[ms:me]) ** 2))
+    assert trunk_drift < 0.02
+
+    # Protocol signature verification rejects mismatched/forged weight blobs during P2P migration
+    mesh = AsyncPrismMesh(net, rtt_scale=0.01)
+    blob = h1.export_weights()
+    assert blob["protocol_signature"] == net.protocol_signature
+
+    forged = dict(blob)
+    forged["protocol_signature"] = "0" * 64
+    with pytest.raises(ValueError, match="Protocol signature mismatch"):
+        mesh.nodes[0].install_from_blob(forged)
+
+
+def test_sigreg_analytical_gradient_matches_finite_diff():
+    rng = np.random.default_rng(123)
+    sigreg = SIGReg(knots=17, num_proj=24, seed=7)
+    batch = rng.normal(0, 0.8, size=(12, 8))
+    dirs = rng.normal(size=(8, 24))
+    dirs /= np.linalg.norm(dirs, axis=0, keepdims=True)
+
+    loss, grad = sigreg.loss_and_grad_last(batch, directions=dirs)
+    assert loss >= 0.0
+
+    eps = 1e-6
+    num_grad = np.zeros(8)
+    for j in range(8):
+        b_plus = batch.copy()
+        b_minus = batch.copy()
+        b_plus[-1, j] += eps
+        b_minus[-1, j] -= eps
+        l_plus, _ = sigreg.loss_and_grad_last(b_plus, directions=dirs)
+        l_minus, _ = sigreg.loss_and_grad_last(b_minus, directions=dirs)
+        num_grad[j] = (l_plus - l_minus) / (2.0 * eps)
+
+    assert np.allclose(grad, num_grad, atol=1e-5, rtol=1e-4)
+
+    # Collapsed constant batch must have much higher SIGReg loss than isotropic normal
+    collapsed = np.zeros((32, 8))
+    iso = rng.normal(0, 1.0, size=(32, 8))
+    l_col, _ = sigreg.loss_and_grad_last(collapsed, directions=dirs)
+    l_iso, _ = sigreg.loss_and_grad_last(iso, directions=dirs)
+    assert l_col > 3.0 * l_iso
+
+
+def test_bilinear_intent_router_learns_direct_routing():
+    rng = np.random.default_rng(19)
+    router = BilinearIntentRouter(dim=16, hidden=24, seed=3)
+    z = rng.normal(0, 0.5, size=16)
+    m = np.zeros(16)
+    m[4:8] = 1.0
+    target = l2_normalize(np.concatenate([np.zeros(8), np.ones(4), np.zeros(4)]))
+
+    sim_before = cosine_sim(router.route(z, m), target)
+    for _ in range(80):
+        router.learn(z, m, target, lr=0.05)
+    sim_after = cosine_sim(router.route(z, m), target)
+    assert sim_after > sim_before + 0.35
+
+
+def test_guarded_refraction_switches_from_uncertain_peer():
+    net, rng = _train_network(anchored=True, enable_hebbian=False, steps=500)
+    root = net.holons["H0_root"]
+
+    # Pick a sample that activates at least one band in blind inference
+    s_complex = None
+    for _ in range(20):
+        cand, _ = generate_sample(rng, net.dim, net.macro_slice, net.prism, "complex")
+        prev = net.infer_blind(cand, guarded=False)
+        if prev["chosen_peers"]:
+            s_complex = cand
+            top_b, top_id, _ = prev["chosen_peers"][0]
+            break
+    assert s_complex is not None
+
+    # Keep top_id ranked first via higher reputation, then spike its epistemic disagreement
+    sibling_id = top_id.replace("_p0", "_p1") if "_p0" in top_id else top_id.replace("_p1", "_p0")
+    root.children[top_id]["reputation"] = 0.85
+    root.children[sibling_id]["reputation"] = 0.55
+    net.holons[top_id].head_a.b2 += 1.0
+    net.holons[top_id].head_b.b2 -= 1.0
+
+    res_guarded = net.infer_blind(s_complex, guarded=True)
+    assert res_guarded["guarded_checks"] >= 1
+    assert res_guarded["guarded_switches"] >= 1
+
+

@@ -1,4 +1,4 @@
-"""Orchestrator for PRISM v0.2: Oracle-free blind refraction, Canary probes, and local JEPA training."""
+"""Orchestrator for PRISM v0.3: Oracle-free blind refraction, EMA teacher cascade, Canary probes, and protocol signatures."""
 
 from __future__ import annotations
 
@@ -6,14 +6,14 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from prism.holon import FractalHolon, SpectralPrism
-from prism.math_utils import SimHashLSH, cosine_sim
+from prism.math_utils import SimHashLSH, compute_protocol_signature, cosine_sim
 from prism.network import PhysicalNetwork, SemanticDHT
 
 
 class FractalJEPANetwork:
     """
     Coordinates the fractal holon hierarchy, oracle-free spectral prism routing,
-    LSH DHT, Canary Byzantine verification, and Hebbian physical migration.
+    LSH DHT, EMA teacher cascade, Canary Byzantine verification, and Hebbian physical migration.
     """
 
     def __init__(
@@ -23,6 +23,10 @@ class FractalJEPANetwork:
         band_dim: int = 4,
         anchored: bool = True,
         byzantine_child: Optional[str] = None,
+        objective: str = "continuous_l1",
+        regularizer: str = "sigreg",
+        ema_decay: float = 0.99,
+        context_weight: float = 0.5,
         seed: int = 123,
     ):
         self.dim = dim
@@ -30,6 +34,10 @@ class FractalJEPANetwork:
         self.band_dim = band_dim
         self.anchored = anchored
         self.byzantine_child = byzantine_child
+        self.objective = objective
+        self.regularizer = regularizer
+        self.ema_decay = ema_decay
+        self.context_weight = context_weight
         self._rng = np.random.default_rng(seed)
 
         self.macro_slice = (0, dim - n_bands * band_dim)
@@ -42,6 +50,9 @@ class FractalJEPANetwork:
 
         q, _ = np.linalg.qr(self._rng.normal(size=(dim, dim)))
         self.anchor_basis = q[:12]
+        self.protocol_signature = compute_protocol_signature(
+            self.anchor_basis, dim, n_bands, band_dim, objective=objective
+        )
 
         self.lsh = SimHashLSH(dim=dim, n_bits=12, seed=seed)
         self.dht = SemanticDHT(self.lsh)
@@ -65,6 +76,11 @@ class FractalJEPANetwork:
             self.anchor_basis,
             n_critic_bands=self.n_bands,
             anchored=self.anchored,
+            objective=self.objective,
+            regularizer=self.regularizer,
+            ema_decay=self.ema_decay,
+            context_weight=self.context_weight,
+            protocol_signature=self.protocol_signature,
             seed=seed,
         )
         root_mask = np.zeros(self.dim)
@@ -95,6 +111,11 @@ class FractalJEPANetwork:
                     self.anchor_basis,
                     n_critic_bands=2,
                     anchored=self.anchored,
+                    objective=self.objective,
+                    regularizer=self.regularizer,
+                    ema_decay=self.ema_decay,
+                    context_weight=self.context_weight,
+                    protocol_signature=self.protocol_signature,
                     seed=seed + 10 + b * 2 + peer_idx,
                 )
                 h1.context_mask = ctx_mask.copy()
@@ -115,6 +136,11 @@ class FractalJEPANetwork:
                         self.anchor_basis,
                         n_critic_bands=1,
                         anchored=self.anchored,
+                        objective=self.objective,
+                        regularizer=self.regularizer,
+                        ema_decay=self.ema_decay,
+                        context_weight=self.context_weight,
+                        protocol_signature=self.protocol_signature,
                         seed=seed + 100 + b * 4 + peer_idx * 2 + sub_idx,
                     )
                     h2.context_mask = ctx_mask.copy()
@@ -133,16 +159,33 @@ class FractalJEPANetwork:
         s_out, disagreement, _ = self.holons[holon_id].forward_local(s_in)
         return s_out, disagreement
 
-    def _select_peer(self, parent: FractalHolon, query_vec: np.ndarray) -> str:
+    def _rank_peers(
+        self,
+        parent: FractalHolon,
+        query_vec: np.ndarray,
+        s_state: Optional[np.ndarray] = None,
+        top_k: int = 2,
+    ) -> List[str]:
+        """Rank candidate peers using BilinearIntentRouter ([z, m, z*m, prev_route]) + DHT + BGP."""
+        routed_q = parent.intent_router.route(s_state, query_vec) if s_state is not None else query_vec
         candidates = list(parent.children.keys())
-        ranked = self.dht.lookup(query_vec, candidates=candidates, top_k=min(4, len(candidates)))
-        return max(
-            ranked,
+        ranked = self.dht.lookup(routed_q, candidates=candidates, top_k=min(4, len(candidates)))
+        ranked.sort(
             key=lambda cid: (
-                cosine_sim(query_vec, parent.children[cid]["centroid"])
+                cosine_sim(routed_q, parent.children[cid]["centroid"])
                 * parent.children[cid]["reputation"]
             ),
+            reverse=True,
         )
+        return ranked[:top_k]
+
+    def _select_peer(
+        self,
+        parent: FractalHolon,
+        query_vec: np.ndarray,
+        s_state: Optional[np.ndarray] = None,
+    ) -> str:
+        return self._rank_peers(parent, query_vec, s_state=s_state, top_k=1)[0]
 
     def infer_blind(
         self,
@@ -150,14 +193,23 @@ class FractalJEPANetwork:
         tau_stop: float = 0.25,
         tau_refract: float = 0.14,
         max_depth: int = 2,
+        guarded: bool = False,
+        guard_disagree_threshold: float = 0.08,
+        guard_rep_threshold: float = 0.90,
     ) -> dict:
         """
         Oracle-free inference: decides early-exit and refraction bands solely from
         epistemic disagreement, protocol-port drift consistency, and the learned Surprise Critic.
+
+        When `guarded=True` (Guarded Refraction, distilled from INTACT-JEPA's Guarded A),
+        evaluates the Direct top-1 peer as guaranteed reference and verifies 1 local backup peer
+        only if top-1 has high epistemic disagreement or borderline BGP reputation.
         """
         total_rtt_ms = 0.0
         nodes_visited = 0
         max_level_reached = 0
+        guarded_checks = 0
+        guarded_switches = 0
 
         root = self.holons["H0_root"]
         s_curr, root_disagree, raw_root = root.forward_local(s_in)
@@ -180,6 +232,8 @@ class FractalJEPANetwork:
                 "max_level": 0,
                 "rtt_ms": total_rtt_ms,
                 "early_exit": True,
+                "guarded_checks": guarded_checks,
+                "guarded_switches": guarded_switches,
             }
 
         # Select only bands whose learned Surprise Critic exceeds threshold (or all if port drifted)
@@ -196,6 +250,8 @@ class FractalJEPANetwork:
                 "max_level": 0,
                 "rtt_ms": total_rtt_ms,
                 "early_exit": True,
+                "guarded_checks": guarded_checks,
+                "guarded_switches": guarded_switches,
             }
 
         stage1_rtts: List[float] = []
@@ -206,24 +262,63 @@ class FractalJEPANetwork:
         for b in active_bands:
             s_b, e_b = self.prism.slices[b]
             b_vec = np.zeros(self.dim)
-            # Route using band excitation pattern
-            b_vec[s_b:e_b] = s_curr[s_b:e_b] if np.linalg.norm(s_curr[s_b:e_b]) > 1e-4 else 1.0
+            # Non-negative spectral amplitude profile for band routing
+            b_vec[s_b:e_b] = np.abs(s_curr[s_b:e_b]) + 0.1
 
-            chosen_id = self._select_peer(root, b_vec)
+            ranked_ids = self._rank_peers(root, b_vec, s_state=s_curr, top_k=4)
+            chosen_id = ranked_ids[0]
             child = self.holons[chosen_id]
             rtt, chosen_machine = self.net.min_rtt(root.machine_id, chosen_id)
             stage1_rtts.append(rtt)
             nodes_visited += 1
             max_level_reached = max(max_level_reached, 1)
-            chosen_peers.append((b, chosen_id, chosen_machine))
 
             s_child, child_disagree = self._call_peer(chosen_id, s_curr)
-
             sl = child.band_slice
             assert sl is not None
             rep = root.children[chosen_id]["reputation"]
+            out_norm = float(np.linalg.norm(s_child[sl[0]:sl[1]]))
+
+            # Guarded Refraction: keep Direct top-1 as reference, verify 1 local backup in same band only if uncertain
+            if (
+                guarded
+                and (
+                    child_disagree > guard_disagree_threshold
+                    or rep < guard_rep_threshold
+                    or out_norm >= 8.0
+                )
+            ):
+                alt_id = next(
+                    (cid for cid in ranked_ids[1:] if self.holons[cid].band_slice == sl),
+                    None,
+                )
+                if alt_id is not None:
+                    alt_child = self.holons[alt_id]
+                    guarded_checks += 1
+                    alt_rtt, alt_machine = self.net.min_rtt(root.machine_id, alt_id)
+                    stage1_rtts.append(alt_rtt)
+                    nodes_visited += 1
+                    s_alt, alt_disagree = self._call_peer(alt_id, s_curr)
+                    alt_rep = root.children[alt_id]["reputation"]
+                    alt_norm = float(np.linalg.norm(s_alt[sl[0]:sl[1]]))
+
+                    def _guard_risk(disagree: float, r: float, norm_v: float) -> float:
+                        return disagree + max(0.0, 1.0 - r) + (5.0 if norm_v >= 8.0 else 0.0)
+
+                    if _guard_risk(alt_disagree, alt_rep, alt_norm) < _guard_risk(child_disagree, rep, out_norm):
+                        chosen_id = alt_id
+                        child = alt_child
+                        chosen_machine = alt_machine
+                        s_child = s_alt
+                        child_disagree = alt_disagree
+                        rep = alt_rep
+                        out_norm = alt_norm
+                        guarded_switches += 1
+
+            chosen_peers.append((b, chosen_id, chosen_machine))
+
             # Accept child prediction only if peer has healthy reputation and bounded output
-            if rep >= 0.25 and np.linalg.norm(s_child[sl[0]:sl[1]]) < 8.0:
+            if rep >= 0.25 and out_norm < 8.0:
                 s_refined[sl[0]:sl[1]] = s_child[sl[0]:sl[1]]
 
             # Level 2 refraction driven by child's epistemic uncertainty (no oracle!)
@@ -261,6 +356,8 @@ class FractalJEPANetwork:
             "max_level": max_level_reached,
             "rtt_ms": total_rtt_ms,
             "early_exit": False,
+            "guarded_checks": guarded_checks,
+            "guarded_switches": guarded_switches,
         }
 
     def run_canary_probe(self) -> None:
@@ -293,7 +390,7 @@ class FractalJEPANetwork:
         delta_e = e_before - e_after
 
         b_vec = np.zeros(self.dim)
-        b_vec[sl[0]:sl[1]] = s_curr[sl[0]:sl[1]]
+        b_vec[sl[0]:sl[1]] = np.abs(s_curr[sl[0]:sl[1]]) + 0.1
         root.update_bgp_route(target_id, b_vec, delta_e)
 
     def observe(
@@ -326,6 +423,8 @@ class FractalJEPANetwork:
         root.local_learn(s_in, macro_target)
 
         s_curr, _, _ = root.forward_local(s_in)
+        # Slow EMA teacher output stabilizes downstream specialist training (360-JEPA cascade)
+        s_curr_ema = root.forward_teacher(s_in)
         residual = s_true - s_curr
         actual_band_e = np.array([
             float(np.sum(residual[s:e] ** 2)) for (s, e) in self.prism.slices
@@ -338,37 +437,44 @@ class FractalJEPANetwork:
                 continue
             s_b, e_b = self.prism.slices[b]
             b_vec = np.zeros(self.dim)
-            b_vec[s_b:e_b] = s_curr[s_b:e_b] if np.linalg.norm(s_curr[s_b:e_b]) > 1e-4 else 1.0
+            b_vec[s_b:e_b] = np.abs(s_curr_ema[s_b:e_b]) + 0.1
 
-            chosen_id = self._select_peer(root, b_vec)
+            chosen_id = self._select_peer(root, b_vec, s_state=s_curr_ema)
             child = self.holons[chosen_id]
             _, chosen_machine = self.net.min_rtt(root.machine_id, chosen_id)
             sl = child.band_slice
             assert sl is not None
 
             if chosen_id != self.byzantine_child:
-                child_target = s_curr.copy()
+                child_target = s_curr_ema.copy()
                 child_target[sl[0]:sl[1]] = s_true[sl[0]:sl[1]]
-                child.local_learn(s_curr, child_target)
+                child.local_learn(s_curr_ema, child_target)
 
-            s_child, _ = self._call_peer(chosen_id, s_curr)
-            e_before = float(np.sum((s_true[sl[0]:sl[1]] - s_curr[sl[0]:sl[1]]) ** 2))
+            s_child, _ = self._call_peer(chosen_id, s_curr_ema)
+            s_child_ema = child.forward_teacher(s_curr_ema) if chosen_id != self.byzantine_child else s_child
+            e_before = float(np.sum((s_true[sl[0]:sl[1]] - s_curr_ema[sl[0]:sl[1]]) ** 2))
             e_after = float(np.sum((s_true[sl[0]:sl[1]] - s_child[sl[0]:sl[1]]) ** 2))
             delta_e = e_before - e_after
             root.update_bgp_route(chosen_id, b_vec, delta_e)
 
-            if delta_e > 0 and enable_hebbian_migration:
-                self.net.record_hebbian_use(root.machine_id, chosen_id, delta_e)
+            if delta_e > 0:
+                # Train BilinearIntentRouter locally toward detached winning peer centroid (stop-grad)
+                root.intent_router.learn(
+                    s_curr_ema, b_vec, root.children[chosen_id]["centroid"].copy()
+                )
+                if enable_hebbian_migration:
+                    self.net.record_hebbian_use(root.machine_id, chosen_id, delta_e)
 
-            # Sub-holon surprise critic + local update
-            sub_res = s_true[sl[0]:sl[1]] - s_child[sl[0]:sl[1]]
+            # Sub-holon surprise critic + local update fed by slow EMA teacher of H1 (when warmed up)
+            s_handoff = s_child_ema if child.local_updates >= 20 else s_child
+            sub_res = s_true[sl[0]:sl[1]] - s_handoff[sl[0]:sl[1]]
             sub_actual = np.array([
                 float(np.sum((s_true[self.holons[scid].band_slice[0]:self.holons[scid].band_slice[1]]
-                              - s_child[self.holons[scid].band_slice[0]:self.holons[scid].band_slice[1]]) ** 2))
+                              - s_handoff[self.holons[scid].band_slice[0]:self.holons[scid].band_slice[1]]) ** 2))
                 for scid in child.children.keys()
             ])
             if chosen_id != self.byzantine_child:
-                child.update_surprise_critic(s_curr, sub_actual)
+                child.update_surprise_critic(s_curr_ema, sub_actual)
 
             if float(np.sum(sub_res ** 2)) > 0.08:
                 for scid in list(child.children.keys()):
@@ -376,11 +482,11 @@ class FractalJEPANetwork:
                     ssl = sub_h.band_slice
                     assert ssl is not None
                     if chosen_id != self.byzantine_child:
-                        sub_target = s_child.copy()
+                        sub_target = s_handoff.copy()
                         sub_target[ssl[0]:ssl[1]] = s_true[ssl[0]:ssl[1]]
-                        sub_h.local_learn(s_child, sub_target, lr_core=0.005, replay_steps=2)
-                    s_sub, _ = self._call_peer(scid, s_child)
-                    eb = float(np.sum((s_true[ssl[0]:ssl[1]] - s_child[ssl[0]:ssl[1]]) ** 2))
+                        sub_h.local_learn(s_handoff, sub_target, lr_core=0.005, replay_steps=2)
+                    s_sub, _ = self._call_peer(scid, s_handoff)
+                    eb = float(np.sum((s_true[ssl[0]:ssl[1]] - s_handoff[ssl[0]:ssl[1]]) ** 2))
                     ea = float(np.sum((s_true[ssl[0]:ssl[1]] - s_sub[ssl[0]:ssl[1]]) ** 2))
                     de = eb - ea
                     child.update_bgp_route(scid, b_vec, de)
@@ -406,6 +512,7 @@ class FractalJEPANetwork:
         max_depth: int = 2,
         train_local: bool = False,
         enable_hebbian_migration: bool = True,
+        guarded: bool = False,
     ) -> dict:
         """
         Unified entrypoint:
@@ -427,6 +534,7 @@ class FractalJEPANetwork:
             tau_stop=tau_stop,
             tau_refract=tau_refract,
             max_depth=max_depth,
+            guarded=guarded,
         )
         if s_true is not None:
             res["energy_root"] = float(np.sum((s_true - res["s_root"]) ** 2))

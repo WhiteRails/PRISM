@@ -12,6 +12,9 @@ def run_benchmark(
     anchored: bool,
     enable_hebbian: bool = True,
     byzantine_child: Optional[str] = None,
+    objective: str = "continuous_l1",
+    regularizer: str = "sigreg",
+    guarded: bool = False,
     label: str = "",
 ) -> dict:
     rng = np.random.default_rng(2026)
@@ -21,6 +24,8 @@ def run_benchmark(
         band_dim=4,
         anchored=anchored,
         byzantine_child=byzantine_child,
+        objective=objective,
+        regularizer=regularizer,
         seed=42,
     )
 
@@ -34,7 +39,7 @@ def run_benchmark(
     for comp in ("simple", "medium", "complex"):
         for _ in range(50):
             s_in, s_true = generate_sample(rng, net.dim, net.macro_slice, net.prism, comp)
-            res = net.infer(s_in, s_true, train_local=False)
+            res = net.infer(s_in, s_true, train_local=False, guarded=guarded)
             stats[comp].append(res)
 
     total_holons = len(net.holons)
@@ -87,13 +92,15 @@ def demo_procrustes_cold_start() -> None:
 
 
 def main() -> None:
-    print("=== Simulación PRISM v0.2 (Inferencia ciega sin oráculo + Adam/Replay + Canary) ===\n")
+    print("=== PRISM v0.4 Simulation (Oracle-Free + SIGReg + Bilinear Router + Guarded Refraction + EMA) ===\n")
 
     scenarios = [
-        run_benchmark(anchored=True, enable_hebbian=True, label="Anclado + Hebbiano (inferencia sin oráculo)"),
-        run_benchmark(anchored=True, enable_hebbian=False, label="Anclado SIN migración Hebbiana"),
-        run_benchmark(anchored=False, enable_hebbian=True, label="SIN protocolo anclado (deriva rotacional)"),
-        run_benchmark(anchored=True, enable_hebbian=True, byzantine_child="H1_band0_p0", label="Con nodo bizantino en H1_band0_p0 (Canary probes)"),
+        run_benchmark(anchored=True, enable_hebbian=True, objective="continuous_l1", regularizer="sigreg", label="Anchored + Hebbian (SIGReg + continuous_l1 + EMA)"),
+        run_benchmark(anchored=True, enable_hebbian=True, objective="continuous_l1", regularizer="sigreg", guarded=True, label="Anchored + Hebbian + Guarded Refraction"),
+        run_benchmark(anchored=True, enable_hebbian=True, objective="patch_ce", regularizer="sigreg", label="Anchored + Hebbian (SIGReg + patch_ce prototypes)"),
+        run_benchmark(anchored=True, enable_hebbian=False, objective="continuous_l1", regularizer="sigreg", label="Anchored WITHOUT Hebbian migration"),
+        run_benchmark(anchored=False, enable_hebbian=True, objective="continuous_l1", regularizer="sigreg", label="UNANCHORED (Cayley rotational drift)"),
+        run_benchmark(anchored=True, enable_hebbian=True, byzantine_child="H1_band0_p0", guarded=True, label="Byzantine peer H1_band0_p0 (Canary + Guarded)"),
     ]
 
     for s in scenarios:

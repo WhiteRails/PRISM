@@ -14,9 +14,16 @@ from prism.holon import FractalHolon
 class MachineNode:
     """Independent physical peer node hosting local holon replicas and handling async RPCs."""
 
-    def __init__(self, machine_id: int, anchor_basis: np.ndarray, straggler_delay_s: float = 0.0):
+    def __init__(
+        self,
+        machine_id: int,
+        anchor_basis: np.ndarray,
+        expected_signature: str = "",
+        straggler_delay_s: float = 0.0,
+    ):
         self.machine_id = machine_id
         self.anchor_basis = anchor_basis
+        self.expected_signature = expected_signature
         self.straggler_delay_s = straggler_delay_s
         self.hosted_holons: Dict[str, FractalHolon] = {}
         self.rpc_count = 0
@@ -31,9 +38,14 @@ class MachineNode:
             anchor_basis=self.anchor_basis,
             n_critic_bands=holon.n_critic_bands,
             anchored=holon.anchored,
+            objective=holon.objective,
+            regularizer=holon.regularizer,
+            ema_decay=holon.ema_decay,
+            context_weight=holon.context_weight,
+            protocol_signature=holon.protocol_signature,
             seed=0,
         )
-        clone.import_weights(holon.export_weights())
+        clone.import_weights(holon.export_weights(), expected_signature=self.expected_signature or None)
         self.hosted_holons[holon.holon_id] = clone
 
     def install_from_blob(self, blob: dict, n_critic_bands: int = 2, anchored: bool = True) -> None:
@@ -46,9 +58,12 @@ class MachineNode:
             anchor_basis=self.anchor_basis,
             n_critic_bands=n_critic_bands,
             anchored=anchored,
+            objective=blob.get("objective", "continuous_l1"),
+            regularizer=blob.get("regularizer", "sigreg"),
+            protocol_signature=blob.get("protocol_signature", ""),
             seed=0,
         )
-        clone.import_weights(blob)
+        clone.import_weights(blob, expected_signature=self.expected_signature or None)
         self.hosted_holons[blob["holon_id"]] = clone
 
     async def handle_infer(
@@ -91,7 +106,12 @@ class AsyncPrismMesh:
         self.nodes: Dict[int, MachineNode] = {}
         for m_id in range(network.net.n_machines):
             extra = straggler_delay_s if m_id == straggler_machine else 0.0
-            self.nodes[m_id] = MachineNode(m_id, network.anchor_basis, straggler_delay_s=extra)
+            self.nodes[m_id] = MachineNode(
+                m_id,
+                network.anchor_basis,
+                expected_signature=network.protocol_signature,
+                straggler_delay_s=extra,
+            )
 
         for hid, holon in network.holons.items():
             for m_id in network.net.replicas[hid]:
@@ -158,8 +178,8 @@ class AsyncPrismMesh:
         async def _query_branch(band_idx: int) -> Tuple[int, Optional[Tuple[int, int]], Optional[np.ndarray]]:
             s_b, e_b = self.net_model.prism.slices[band_idx]
             b_vec = np.zeros(self.net_model.dim)
-            b_vec[s_b:e_b] = s_curr[s_b:e_b] if np.linalg.norm(s_curr[s_b:e_b]) > 1e-4 else 1.0
-            chosen_id = self.net_model._select_peer(root, b_vec)
+            b_vec[s_b:e_b] = np.abs(s_curr[s_b:e_b]) + 0.1
+            chosen_id = self.net_model._select_peer(root, b_vec, s_state=s_curr)
             rtt_ms, target_m = self.net_model.net.min_rtt(root_node.machine_id, chosen_id)
             scaled_rtt = rtt_ms * self.rtt_scale
 
