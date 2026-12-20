@@ -145,8 +145,10 @@ async def evaluate_kr3_async_mesh(
     """
     KR3: Paired AsyncPrismMesh comparison under identical network conditions and
     a configured slow peer (`straggler_machine=2`, 120 ms extra delay, 40 ms stage timeout):
-      - migration_disabled (0 live migrations)
-      - migration_enabled (live signature-verified Hebbian replication to machine 0)
+      - migration_disabled (0 live migrations; all holons stay on initial distributed machines)
+      - straggler_evacuation_distributed (distributed control: evacuate ONLY holons on
+        `straggler_machine` to healthy non-root peers, preserving ordinary network hops)
+      - migration_enabled (full colocation: replicate all 24 non-root holons onto machine 0)
     """
     net_base, _ = build_trained_network(
         net_seed=net_seed,
@@ -167,19 +169,28 @@ async def evaluate_kr3_async_mesh(
         out: Dict[str, dict] = {}
         root_h = mesh.nodes[0].hosted_holons["H0_root"]
         for comp, pairs in dataset.items():
-            walls, energies, timeouts, nodes = [], [], [], []
+            walls, energies, nodes = [], [], []
+            t_l1_list, t_l2_list, t_tot_list, rej_list, affected_list = [], [], [], [], []
             for s_in, s_true in pairs:
                 root_h.intent_router.last_route = np.zeros(net_base.dim)
                 res = await mesh.infer_async(s_in, stage_timeout_s=stage_timeout_s)
                 walls.append(res["wall_ms"])
                 energies.append(float(np.sum((s_true - res["s_pred"]) ** 2)))
-                timeouts.append(res["timed_out_branches"])
+                t_l1_list.append(res["timeouts_l1"])
+                t_l2_list.append(res["timeouts_l2"])
+                t_tot_list.append(res["timed_out_branches"])
+                rej_list.append(res["rejected_patches"])
+                affected_list.append(1 if res["timeout_affected"] else 0)
                 nodes.append(res["nodes_visited"])
             out[comp] = {
                 "n": len(pairs),
                 "wall_ms_mean": float(np.mean(walls)),
                 "wall_ms_p95": float(np.percentile(walls, 95)),
-                "timeouts_total": int(np.sum(timeouts)),
+                "timeouts_l1_total": int(np.sum(t_l1_list)),
+                "timeouts_l2_total": int(np.sum(t_l2_list)),
+                "timeouts_total": int(np.sum(t_tot_list)),
+                "rejected_patches_total": int(np.sum(rej_list)),
+                "affected_queries": int(np.sum(affected_list)),
                 "energy_final_mean": float(np.mean(energies)),
                 "nodes_visited_mean": float(np.mean(nodes)),
             }
@@ -187,7 +198,35 @@ async def evaluate_kr3_async_mesh(
 
     disabled_stats = await _eval_mesh(mesh_disabled)
 
-    # Fresh identical mesh with live signature-verified migration enabled for Level 1 & 2 holons
+    # Distributed control: evacuate ONLY holons hosted on straggler_machine to healthy non-root peers
+    net_dist, _ = build_trained_network(
+        net_seed=net_seed,
+        train_seed=train_seed,
+        train_steps=train_steps,
+        enable_hebbian_migration=False,
+    )
+    mesh_distributed = AsyncPrismMesh(
+        net_dist,
+        rtt_scale=rtt_scale,
+        straggler_machine=straggler_machine,
+        straggler_delay_s=straggler_delay_s,
+    )
+    healthy_remote_machines = [
+        m for m in range(net_dist.net.n_machines) if m not in (0, straggler_machine)
+    ]
+    t_dist0 = time.perf_counter()
+    evac_idx = 0
+    for hid, holon in list(net_dist.holons.items()):
+        if holon.level >= 1 and straggler_machine in net_dist.net.replicas[hid]:
+            target_m = healthy_remote_machines[evac_idx % len(healthy_remote_machines)]
+            evac_idx += 1
+            await mesh_distributed.migrate_holon_live(
+                straggler_machine, target_m, hid, evict_source=True
+            )
+    straggler_evac_wall_ms = (time.perf_counter() - t_dist0) * 1000.0
+    distributed_stats = await _eval_mesh(mesh_distributed)
+
+    # Full colocation: replicate all 24 Level 1 & 2 holons onto machine 0
     net_mig, _ = build_trained_network(
         net_seed=net_seed,
         train_seed=train_seed,
@@ -214,10 +253,14 @@ async def evaluate_kr3_async_mesh(
             "rtt_scale": rtt_scale,
             "stage_timeout_s": stage_timeout_s,
             "n_per_complexity": n_per_complexity,
+            "straggler_evacuation_migrations": mesh_distributed.live_migrations,
+            "straggler_evacuation_wall_ms": straggler_evac_wall_ms,
+            "straggler_evacuation_targets": healthy_remote_machines,
             "live_migrations": mesh_enabled.live_migrations,
             "migration_wall_ms": migration_wall_ms,
         },
         "migration_disabled": disabled_stats,
+        "straggler_evacuation_distributed": distributed_stats,
         "migration_enabled": enabled_stats,
     }
 
@@ -296,19 +339,36 @@ def main() -> None:
     kr3 = report["kr3_mesh_tradeoff"]
     cfg = kr3["config"]
     print(
-        f"\n--- KR3: Async Mesh Migration Disabled vs Enabled "
+        f"\n--- KR3: Async Mesh 3-Arm Comparison "
         f"(straggler=machine {cfg['straggler_machine']} +{int(cfg['straggler_delay_s']*1000)}ms, "
-        f"timeout={int(cfg['stage_timeout_s']*1000)}ms, n={cfg['n_per_complexity']}/complexity, "
-        f"live_migrations={cfg['live_migrations']}) ---"
+        f"timeout={int(cfg['stage_timeout_s']*1000)}ms, n={cfg['n_per_complexity']}/complexity) ---"
+    )
+    print(
+        f"  Migration overhead (outside query timing): "
+        f"straggler_only={cfg['straggler_evacuation_migrations']} holons in {cfg['straggler_evacuation_wall_ms']:.2f} ms | "
+        f"all_local={cfg['live_migrations']} holons in {cfg['migration_wall_ms']:.2f} ms"
     )
     for comp in ("simple", "medium", "complex"):
         d = kr3["migration_disabled"][comp]
+        s = kr3["straggler_evacuation_distributed"][comp]
         e = kr3["migration_enabled"][comp]
         print(
-            f"  [{comp:7s}] wall_mean={d['wall_ms_mean']:5.2f} -> {e['wall_ms_mean']:5.2f} ms "
-            f"| p95={d['wall_ms_p95']:5.2f} -> {e['wall_ms_p95']:5.2f} ms "
-            f"| timeouts={d['timeouts_total']:2d} -> {e['timeouts_total']:2d} "
-            f"| E={d['energy_final_mean']:.4f} -> {e['energy_final_mean']:.4f}"
+            f"  [{comp:7s}] disabled    : wall={d['wall_ms_mean']:5.2f} ms (p95={d['wall_ms_p95']:5.2f}) "
+            f"| timeouts L1={d['timeouts_l1_total']:2d}, L2={d['timeouts_l2_total']:2d} "
+            f"(affected={d['affected_queries']:2d}/{d['n']}, rej={d['rejected_patches_total']}) "
+            f"| E={d['energy_final_mean']:.4f}"
+        )
+        print(
+            f"  [{comp:7s}] straggler_ev: wall={s['wall_ms_mean']:5.2f} ms (p95={s['wall_ms_p95']:5.2f}) "
+            f"| timeouts L1={s['timeouts_l1_total']:2d}, L2={s['timeouts_l2_total']:2d} "
+            f"(affected={s['affected_queries']:2d}/{s['n']}, rej={s['rejected_patches_total']}) "
+            f"| E={s['energy_final_mean']:.4f}"
+        )
+        print(
+            f"  [{comp:7s}] all_local_m0: wall={e['wall_ms_mean']:5.2f} ms (p95={e['wall_ms_p95']:5.2f}) "
+            f"| timeouts L1={e['timeouts_l1_total']:2d}, L2={e['timeouts_l2_total']:2d} "
+            f"(affected={e['affected_queries']:2d}/{e['n']}, rej={e['rejected_patches_total']}) "
+            f"| E={e['energy_final_mean']:.4f}"
         )
 
 
