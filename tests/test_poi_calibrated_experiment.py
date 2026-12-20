@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import pytest
 
 from prism.poi_experiment import (
     ExperimentConfig,
+    SlidingWindowScorer,
     TaskRunRecord,
     _generate_splits_and_traces,
     build_frozen_calibration_scores,
+    run_async_crypto_shortest_path_benchmark,
     run_calibrated_poi_scenario,
+    run_online_vs_frozen_scenario,
     summarize_paired_records,
 )
 
@@ -118,3 +122,70 @@ def test_calibrated_poi_reproducibility_and_baseline_gain():
     assert ov["ci95_clustered_pp"][0] > cfg.min_worthwhile_pp
     assert ov["verdict"] == "improvement"
     assert ov["history"]["bytes_per_verified_success"] < ov["random"]["bytes_per_verified_success"]
+
+
+def test_sliding_window_scorer_eviction_and_cold_start():
+    scorer = SlidingWindowScorer(window_size=4, initial_counts={("shortest_path", "k1"): (1, 1)})
+    assert scorer.score("shortest_path", "unseen") == pytest.approx(0.5, abs=1e-12)
+    assert scorer.score("shortest_path", "k1") == pytest.approx(2 / 3, abs=1e-12)
+
+    # Four consecutive failures evict the initial success completely
+    for _ in range(4):
+        scorer.record("shortest_path", "k1", False)
+    assert scorer.score("shortest_path", "k1") == pytest.approx(1 / 6, abs=1e-12)
+
+    # Cold-start peer climbs above degraded known peer after 3 successes
+    for _ in range(3):
+        scorer.record("shortest_path", "unseen", True)
+    assert scorer.score("shortest_path", "unseen") == pytest.approx(4 / 5, abs=1e-12)
+    assert scorer.score("shortest_path", "unseen") > scorer.score("shortest_path", "k1")
+
+
+def test_online_vs_frozen_reproducible_and_recovers_under_churn():
+    cfg = ExperimentConfig(
+        name="churn_test",
+        seed=2028,
+        n_blocks=20,
+        tasks_per_block=25,
+        n_cold_start_specialists=20,
+        honest_churn_fraction=0.50,
+        online_window_size=25,
+    )
+    res1 = run_online_vs_frozen_scenario(cfg)
+    res2 = run_online_vs_frozen_scenario(cfg)
+    assert res1 == res2
+
+    ov_of = res1["overall"]["online_vs_frozen"]
+    assert ov_of["arm_a_success_pct"] > ov_of["arm_b_success_pct"]
+    assert ov_of["paired_diff_pp"] > 0.0
+
+    # Frozen arm must match the original standalone runner bit-for-bit
+    standalone = run_calibrated_poi_scenario(cfg)
+    assert res1["overall"]["frozen_vs_random"]["paired_diff_pp"] == pytest.approx(
+        standalone["overall"]["paired_diff_pp"], abs=1e-12
+    )
+
+
+def test_async_crypto_shortest_path_benchmark_concurrency_gt_1():
+    res = asyncio.run(
+        run_async_crypto_shortest_path_benchmark(
+            seed=2026,
+            n_blocks=6,
+            tasks_per_block=6,
+            n_calibration_tasks=24,
+            concurrency=2,
+            max_requests=3,
+            deadline_ms=45.0,
+            online_window_size=15,
+            honest_churn_fraction=0.50,
+        )
+    )
+    assert res["config"]["concurrency"] == 2
+    assert res["config"]["verifier"] == "shortest-path-opt-v1"
+    for arm in ("online", "frozen", "random"):
+        vc = res["diagnostics"][arm]["verdict_counts"]
+        assert vc["accepted"] > 0
+        # Real cryptographic gating rejects forged signatures and suboptimal paths
+        assert vc["rejected_signature"] + vc["rejected_verifier"] > 0
+    assert res["comparisons"]["online_vs_random"]["n_tasks"] == 36
+
