@@ -78,7 +78,7 @@ class PhysicalNetwork:
         from_machine: int,
         holon_id: str,
         utility: float,
-        migrate_threshold: float = 2.2,
+        migrate_threshold: float = 0.9,
     ) -> bool:
         """Accumulate co-activation utility and replicate hot holons locally."""
         if from_machine in self.replicas[holon_id]:

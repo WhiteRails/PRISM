@@ -7,6 +7,7 @@ name = "prism-jepa"
 version = "0.1.0"
 description = "PRISM: Decentralized Fractal JEPA with energy-guided spectral refraction, semantic BGP/LSH routing, and Hebbian P2P migration."
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",

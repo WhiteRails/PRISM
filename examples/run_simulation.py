@@ -1,11 +1,11 @@
-"""Benchmark comparativo de PRISM sobre escenarios anclados, deriva, Hebbian y bizantinos."""
+"""Comparative benchmark for PRISM v0.2 (Oracle-free refraction, Adam+Replay, Procrustes, Canary probes)."""
 
 from __future__ import annotations
 
 from typing import Optional
 import numpy as np
 
-from prism import FractalJEPANetwork, generate_sample
+from prism import FractalHolon, FractalJEPANetwork, generate_sample
 
 
 def run_benchmark(
@@ -24,16 +24,17 @@ def run_benchmark(
         seed=42,
     )
 
-    for _ in range(1500):
+    for _ in range(1000):
         comp = rng.choice(["simple", "medium", "complex"], p=[0.4, 0.35, 0.25])
         s_in, s_true = generate_sample(rng, net.dim, net.macro_slice, net.prism, comp)
-        net.infer(s_in, s_true, train_local=True, enable_hebbian_migration=enable_hebbian)
+        net.observe(s_in, s_true, enable_hebbian_migration=enable_hebbian)
 
+    # Evaluation runs STRICTLY BLIND (infer_blind never sees s_true; s_true only scores MSE afterward)
     stats = {"simple": [], "medium": [], "complex": []}
     for comp in ("simple", "medium", "complex"):
         for _ in range(50):
             s_in, s_true = generate_sample(rng, net.dim, net.macro_slice, net.prism, comp)
-            res = net.infer(s_in, s_true, train_local=False, enable_hebbian_migration=False)
+            res = net.infer(s_in, s_true, train_local=False)
             stats[comp].append(res)
 
     total_holons = len(net.holons)
@@ -54,14 +55,45 @@ def run_benchmark(
     return summary
 
 
+def demo_procrustes_cold_start() -> None:
+    rng = np.random.default_rng(77)
+    dim = 24
+    q_anchor, _ = np.linalg.qr(rng.normal(size=(dim, dim)))
+    rot_q, _ = np.linalg.qr(rng.normal(size=(dim, dim)))
+
+    # Cold-start holon whose internal latent space is rotated by an arbitrary orthogonal matrix rot_q
+    cold = FractalHolon(
+        "H_cold_start",
+        level=1,
+        dim=dim,
+        band_slice=None,
+        machine_id=2,
+        anchor_basis=q_anchor[:12],
+        internal_rotation=rot_q,
+        seed=9,
+    )
+    # Deliberately misalign W_port initially as if coming from a foreign latent space
+    cold.W_port = rot_q.T
+
+    calib_in = rng.normal(0, 0.5, size=(32, dim))
+    calib_target = np.stack([cold.forward_local(x)[2] for x in calib_in], axis=0)
+
+    before_err = float(
+        np.mean([np.sum((cold.forward_local(x)[0] - y) ** 2) for x, y in zip(calib_in, calib_target)])
+    )
+    after_err = cold.align_procrustes(calib_in, calib_target)
+    print(f"--- Alineación en frío (Procrustes ortogonal, nodo rotado 24D) ---")
+    print(f"  Error de protocolo antes={before_err:.4f} -> después={after_err:.6e}\n")
+
+
 def main() -> None:
-    print("=== Simulación PRISM (Fractal JEPA P2P sin backprop global) ===\n")
+    print("=== Simulación PRISM v0.2 (Inferencia ciega sin oráculo + Adam/Replay + Canary) ===\n")
 
     scenarios = [
-        run_benchmark(anchored=True, enable_hebbian=True, label="Con protocolo anclado + Hebbian"),
-        run_benchmark(anchored=True, enable_hebbian=False, label="Con protocolo anclado SIN migración Hebbiana"),
-        run_benchmark(anchored=False, enable_hebbian=True, label="SIN protocolo anclado (deriva de representación)"),
-        run_benchmark(anchored=True, enable_hebbian=True, byzantine_child="H1_band0_p0", label="Con nodo bizantino en H1_band0_p0"),
+        run_benchmark(anchored=True, enable_hebbian=True, label="Anclado + Hebbiano (inferencia sin oráculo)"),
+        run_benchmark(anchored=True, enable_hebbian=False, label="Anclado SIN migración Hebbiana"),
+        run_benchmark(anchored=False, enable_hebbian=True, label="SIN protocolo anclado (deriva rotacional)"),
+        run_benchmark(anchored=True, enable_hebbian=True, byzantine_child="H1_band0_p0", label="Con nodo bizantino en H1_band0_p0 (Canary probes)"),
     ]
 
     for s in scenarios:
@@ -78,6 +110,8 @@ def main() -> None:
                 f"  -> Reputación BGP raíz: bizantino={s['byzantine_rep']:.3f} vs par honesto={s['honest_rep']:.3f}"
             )
         print()
+
+    demo_procrustes_cold_start()
 
 
 if __name__ == "__main__":
