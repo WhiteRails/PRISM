@@ -24,6 +24,8 @@ use crate::protocol::{
     SignedResponse, VerificationContract,
 };
 
+pub const VERIFIER_VIDEO_CONTINUATION: &str = "poi-video-continuation-v0.1";
+pub const VIDEO_CAPABILITY: &str = "task:video_continuation:rgb32";
 pub const VERIFIER_SHORTEST_PATH: &str = "poi-shortest-path-v0.1";
 pub const VERIFIER_LATENT_ENERGY: &str = "poi-latent-energy-v0.1";
 
@@ -296,6 +298,27 @@ impl LocalVerifierGate {
         response: &SignedResponse,
         verifier_budget_ms: f64,
     ) -> VerificationOutcome {
+        self.verify(contract, response, verifier_budget_ms, None)
+    }
+
+    /// Verify a labeled video challenge using an answer retained by this client.
+    pub fn verify_video_continuation(
+        &mut self,
+        contract: &VerificationContract,
+        response: &SignedResponse,
+        verifier_budget_ms: f64,
+        expected: usize,
+    ) -> VerificationOutcome {
+        self.verify(contract, response, verifier_budget_ms, Some(expected))
+    }
+
+    fn verify(
+        &mut self,
+        contract: &VerificationContract,
+        response: &SignedResponse,
+        verifier_budget_ms: f64,
+        expected_video_choice: Option<usize>,
+    ) -> VerificationOutcome {
         let t0 = Instant::now();
 
         if self.policy.negotiate(&contract.security_profile).is_err() {
@@ -391,6 +414,16 @@ impl LocalVerifierGate {
         }
 
         let v_res = match contract.verifier_id.as_str() {
+            VERIFIER_VIDEO_CONTINUATION => {
+                let choice = serde_json::from_str::<serde_json::Value>(&response.answer_json_raw)
+                    .ok()
+                    .and_then(|answer| answer["choice"].as_u64());
+                match expected_video_choice {
+                    Some(expected) if choice == Some(expected as u64) => Ok(()),
+                    Some(_) => Err("incorrect continuation".into()),
+                    None => Err("missing local continuation label".into()),
+                }
+            }
             VERIFIER_SHORTEST_PATH => {
                 let graph: Result<GraphProblem, _> = serde_json::from_value(contract.problem_json.clone());
                 let ans: Result<ShortestPathAnswer, _> = serde_json::from_str(&response.answer_json_raw);
@@ -674,6 +707,50 @@ impl SpecialistSelector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_choice_requires_the_client_label() {
+        let identity = NodeIdentity::generate().unwrap();
+        let contract = VerificationContract::create(
+            "video_continuation",
+            "rgb32",
+            serde_json::json!({"continuations_rgb32": ["a", "b", "c"]}),
+            VERIFIER_VIDEO_CONTINUATION,
+            16384,
+            1.0,
+            1000.0,
+            30.0,
+        );
+        let response = SignedResponse::create_signed(
+            &identity,
+            "video_test".into(),
+            &contract,
+            serde_json::json!({"choice": 1}),
+            serde_json::json!({"latent_distances": [0.4, 0.1, 0.2]}),
+            1.0,
+            1.0,
+        )
+        .unwrap();
+        let mut gate = LocalVerifierGate::new(String::new());
+        assert_eq!(
+            gate.verify_video_continuation(&contract, &response, 100.0, 1).verdict,
+            VerificationVerdict::Accepted,
+        );
+        assert_eq!(
+            gate.verify_video_continuation(&contract, &response, 100.0, 1).verdict,
+            VerificationVerdict::RejectedReplay,
+        );
+        let mut gate = LocalVerifierGate::new(String::new());
+        assert_eq!(
+            gate.verify_video_continuation(&contract, &response, 100.0, 0).verdict,
+            VerificationVerdict::RejectedProofInvalid,
+        );
+        let mut gate = LocalVerifierGate::new(String::new());
+        assert_eq!(
+            gate.verify_response(&contract, &response, 100.0).verdict,
+            VerificationVerdict::RejectedProofInvalid,
+        );
+    }
 
     #[test]
     fn test_shortest_path_verifier_accepts_optimal_and_rejects_forged() {

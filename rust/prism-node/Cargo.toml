@@ -3,7 +3,7 @@ name = "prism-node"
 version = "0.1.0"
 edition = "2021"
 description = "PRISM + PoI KR5 real decentralized P2P node with Kademlia DHT, hybrid post-quantum channels (X25519+ML-KEM-768, ML-DSA-65, AES-256-GCM, SHA-384), autonomous live holon migration, and local verification."
-license = "Apache-2.0"
+license-file = "../../LICENSE"
 
 [dependencies]
 aws-lc-rs = "1.18.2"
@@ -11,6 +11,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 hex = "0.4.3"
 rand = "0.8.8"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.157"
+# Verification contracts are serialized on one peer and checked on another.
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 tokio = { version = "1.54.1", features = ["full"] }
 uuid = { version = "1.29.3", features = ["v4"] }

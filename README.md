@@ -2,7 +2,7 @@
 
 **Predictive Refracted Intelligence via Semantic Mesh**
 
-[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10+-3776AB.svg)](pyproject.toml)
 
 > **Distributed, fractal, energy-guided intelligence: oracle-free conditional P2P compute without global backpropagation or monolithic datacenters.**
@@ -149,6 +149,4 @@ Contributions, theoretical critiques, and experiments are welcome!
 
 ## License
 
-This project is licensed under the **[Apache License 2.0](LICENSE)**.
-
-**Why Apache 2.0?** Because PRISM is both an AI architecture and an open P2P protocol designed for broad adoption across academic research, community nodes, and commercial deployments, Apache 2.0 pairs permissive reuse with an **explicit patent grant and patent retaliation clause**, protecting the open ecosystem against patent litigation over protocol innovations.
+This project is licensed under the **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)**.

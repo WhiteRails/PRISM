@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, RwLock, Semaphore};
 use tokio::time::timeout;
@@ -21,12 +22,80 @@ use crate::dht::{parse_node_id, KademliaState, ALPHA};
 use crate::holon::{default_protocol_signature, FractalHolon};
 use crate::poi::{
     forge_hostile_shortest_path, solve_shortest_path_dijkstra, LatentEnergyAnswer,
-    LatentEnergyCertificate, VERIFIER_LATENT_ENERGY, VERIFIER_SHORTEST_PATH,
+    LatentEnergyCertificate, VERIFIER_LATENT_ENERGY, VERIFIER_SHORTEST_PATH, VERIFIER_VIDEO_CONTINUATION, VIDEO_CAPABILITY,
 };
 use crate::protocol::{
     now_unix_ms, GraphProblem, NodeManifest, PeerEndpoint, RpcRequest, RpcResponse,
-    SignedProviderRecord, SignedResponse,
+    ShortestPathAnswer, ShortestPathCertificate, SignedProviderRecord, SignedResponse,
 };
+
+fn capability_verifier(key: &str) -> &'static str {
+    if key == VIDEO_CAPABILITY {
+        VERIFIER_VIDEO_CONTINUATION
+    } else if key.starts_with("holon:") {
+        VERIFIER_LATENT_ENERGY
+    } else {
+        VERIFIER_SHORTEST_PATH
+    }
+}
+
+#[derive(Deserialize)]
+struct SpecialistOutput {
+    answer: serde_json::Value,
+    certificate: serde_json::Value,
+}
+
+async fn run_specialist(
+    command: &std::path::Path,
+    problem: &impl Serialize,
+    contract: &crate::protocol::VerificationContract,
+) -> Result<SpecialistOutput, String> {
+    use std::process::Stdio;
+
+    let budget_ms = contract.deadline_ms;
+    if !budget_ms.is_finite() || budget_ms <= 0.0 {
+        return Err("invalid specialist deadline".into());
+    }
+    let budget = Duration::from_secs_f64(budget_ms.min(60_000.0) / 1000.0);
+    let input = serde_json::to_vec(problem).map_err(|e| e.to_string())?;
+    if input.len() > 65_536 {
+        return Err("specialist input exceeds 64 KiB".into());
+    }
+    let max_output = contract.max_bytes.min(65_536);
+    let mut child = tokio::process::Command::new(command)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let mut stdout = child.stdout.take().expect("piped stdout").take(max_output as u64 + 1);
+    let (bytes, status) = timeout(budget, async {
+        let send = async {
+            stdin.write_all(&input).await?;
+            drop(stdin);
+            Ok::<_, std::io::Error>(())
+        };
+        let receive = async {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes).await?;
+            if bytes.len() > max_output {
+                return Err(std::io::Error::other("specialist output exceeds byte limit"));
+            }
+            Ok(bytes)
+        };
+        let (_, bytes) = tokio::try_join!(send, receive)?;
+        Ok::<_, std::io::Error>((bytes, child.wait().await?))
+    })
+    .await
+    .map_err(|_| "local specialist exceeded its deadline".to_string())?
+    .map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err("local specialist returned an error".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NodeMode {
@@ -69,6 +138,8 @@ pub struct NodeConfig {
     pub initial_holons: Vec<String>,
     pub capabilities: Vec<String>,
     pub holon_seed: u64,
+    pub specialist_command: Option<std::path::PathBuf>,
+    pub video_specialist_command: Option<std::path::PathBuf>,
 }
 
 impl Default for NodeConfig {
@@ -89,6 +160,8 @@ impl Default for NodeConfig {
                 "task:shortest_path:hard".into(),
             ],
             holon_seed: 42,
+            specialist_command: None,
+            video_specialist_command: None,
         }
     }
 }
@@ -256,6 +329,9 @@ impl PrismNode {
         let ep = self.self_endpoint();
         let holon_ids: Vec<String> = self.holons.read().await.keys().cloned().collect();
         let mut keys = self.config.capabilities.clone();
+        if self.config.video_specialist_command.is_some() {
+            keys.push(VIDEO_CAPABILITY.into());
+        }
         for hid in holon_ids {
             keys.push(format!("holon:{hid}"));
         }
@@ -263,9 +339,9 @@ impl PrismNode {
         for key in keys {
             if let Ok(rec) = SignedProviderRecord::sign(
                 &self.identity,
-                key,
+                key.clone(),
                 ep.clone(),
-                VERIFIER_SHORTEST_PATH.to_string(),
+                capability_verifier(&key).into(),
                 300,
             ) {
                 dht.store_provider(rec);
@@ -498,6 +574,19 @@ impl PrismNode {
             };
         }
 
+        if contract.verifier_id == VERIFIER_VIDEO_CONTINUATION && contract.domain == "video_continuation" {
+            let Some(command) = &self.config.video_specialist_command else {
+                return RpcResponse::Error {
+                    code: "unsupported_verifier".into(),
+                    message: contract.verifier_id,
+                };
+            };
+            return match run_specialist(command, &contract.problem_json, &contract).await {
+                Ok(output) => self.sign_task_output(&contract, output, t0, 1.0),
+                Err(message) => RpcResponse::Error { code: "specialist_failed".into(), message },
+            };
+        }
+
         if contract.verifier_id != VERIFIER_SHORTEST_PATH {
             return RpcResponse::Error {
                 code: "unsupported_verifier".into(),
@@ -517,6 +606,29 @@ impl PrismNode {
 
         let (ans, cert) = if self.config.mode == NodeMode::Hostile {
             forge_hostile_shortest_path(&graph)
+        } else if let Some(command) = &self.config.specialist_command {
+            match run_specialist(command, &graph, &contract).await {
+                Ok(output) => {
+                    let pair = serde_json::from_value::<ShortestPathAnswer>(output.answer)
+                        .and_then(|answer| {
+                            serde_json::from_value::<ShortestPathCertificate>(output.certificate)
+                                .map(|certificate| (answer, certificate))
+                        });
+                    match pair {
+                        Ok(pair) => pair,
+                        Err(e) => return RpcResponse::Error {
+                            code: "specialist_failed".into(),
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                Err(message) => {
+                    return RpcResponse::Error {
+                        code: "specialist_failed".into(),
+                        message,
+                    }
+                }
+            }
         } else {
             match solve_shortest_path_dijkstra(&graph) {
                 Some(pair) => pair,
@@ -529,18 +641,27 @@ impl PrismNode {
             }
         };
 
-        let compute_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let declared_cost = (graph.edges.len() as f64) / 200.0;
-        let ans_json = serde_json::to_value(&ans).unwrap_or_default();
-        let cert_json = serde_json::to_value(&cert).unwrap_or_default();
+        let output = SpecialistOutput {
+            answer: serde_json::to_value(&ans).unwrap_or_default(),
+            certificate: serde_json::to_value(&cert).unwrap_or_default(),
+        };
+        self.sign_task_output(&contract, output, t0, graph.edges.len() as f64 / 200.0)
+    }
 
+    fn sign_task_output(
+        &self,
+        contract: &crate::protocol::VerificationContract,
+        output: SpecialistOutput,
+        started: Instant,
+        declared_cost: f64,
+    ) -> RpcResponse {
         match SignedResponse::create_signed(
             &self.identity,
             self.config.operator_id.clone(),
-            &contract,
-            ans_json,
-            cert_json,
-            compute_ms,
+            contract,
+            output.answer,
+            output.certificate,
+            started.elapsed().as_secs_f64() * 1000.0,
             declared_cost,
         ) {
             Ok(response) => RpcResponse::TaskResult { response },
@@ -761,21 +882,19 @@ impl PrismNode {
         let holon_ids: Vec<String> = self.holons.read().await.keys().cloned().collect();
 
         let mut keys = self.config.capabilities.clone();
+        if self.config.video_specialist_command.is_some() {
+            keys.push(VIDEO_CAPABILITY.into());
+        }
         for hid in holon_ids {
             keys.push(format!("holon:{hid}"));
         }
 
         for key in keys {
-            let verifier = if key.starts_with("holon:") {
-                VERIFIER_LATENT_ENERGY
-            } else {
-                VERIFIER_SHORTEST_PATH
-            };
             let Ok(record) = SignedProviderRecord::sign(
                 &self.identity,
-                key,
+                key.clone(),
                 sender.clone(),
-                verifier.to_string(),
+                capability_verifier(&key).into(),
                 300,
             ) else {
                 continue;

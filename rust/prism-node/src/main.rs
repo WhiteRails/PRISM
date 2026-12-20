@@ -56,6 +56,12 @@ enum Commands {
         holons: String,
         #[arg(long)]
         identity_file: Option<PathBuf>,
+        /// Local executable that reads a graph and emits an answer and certificate as JSON.
+        #[arg(long)]
+        specialist_command: Option<PathBuf>,
+        /// Local V-JEPA continuation specialist executable.
+        #[arg(long)]
+        video_specialist_command: Option<PathBuf>,
     },
     /// Join an existing PRISM + PoI P2P network with a single command.
     Join {
@@ -82,6 +88,12 @@ enum Commands {
         holons: String,
         #[arg(long)]
         identity_file: Option<PathBuf>,
+        /// Local executable that reads a graph and emits an answer and certificate as JSON.
+        #[arg(long)]
+        specialist_command: Option<PathBuf>,
+        /// Local V-JEPA continuation specialist executable.
+        #[arg(long)]
+        video_specialist_command: Option<PathBuf>,
     },
     /// Run the KR5 benchmark (10,000 queries default) against a live P2P network and emit raw JSONL + SHA-384 logs.
     Bench {
@@ -161,6 +173,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_concurrency,
             holons,
             identity_file,
+            specialist_command,
+            video_specialist_command,
         } => {
             let identity = load_identity(identity_file)?;
             let cfg = NodeConfig {
@@ -173,6 +187,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 delay_ms,
                 max_concurrency,
                 initial_holons: parse_csv_nonempty(&holons),
+                specialist_command,
+                video_specialist_command,
                 ..NodeConfig::default()
             };
             let node = PrismNode::start(identity, cfg).await?;
@@ -198,6 +214,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_concurrency,
             holons,
             identity_file,
+            specialist_command,
+            video_specialist_command,
         } => {
             let identity = load_identity(identity_file)?;
             let cfg = NodeConfig {
@@ -210,6 +228,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 delay_ms,
                 max_concurrency,
                 initial_holons: parse_csv_nonempty(&holons),
+                specialist_command,
+                video_specialist_command,
                 ..NodeConfig::default()
             };
             let node = PrismNode::start(identity, cfg).await?;
@@ -266,6 +286,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 stage_label: stage_label.clone(),
             };
 
+            fs::write(
+                out_dir.join("benchmark_config.json"),
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "workload": "shortest_path_v1",
+                    "seed": seed,
+                    "queries_per_policy": queries,
+                    "block_size": block_size,
+                    "policies": policies,
+                    "deadline_ms": deadline_ms,
+                    "max_requests": max_requests,
+                    "verifier_budget_ms": bcfg.verifier_budget_ms,
+                }))?,
+            )?;
             let qfile = File::create(out_dir.join("queries.jsonl"))?;
             let mut qwriter = BufWriter::new(qfile);
             let (rows, wall_secs) = run_poi_benchmark(&client, &bcfg, &mut qwriter).await?;
@@ -306,7 +339,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             write_sha384_checksums(
                 &out_dir,
-                &["queries.jsonl", "migrations.jsonl", "manifests.json", "summary.json"],
+                &["queries.jsonl", "migrations.jsonl", "manifests.json", "summary.json", "benchmark_config.json"],
             )?;
 
             println!("{}", serde_json::to_string_pretty(&summary)?);

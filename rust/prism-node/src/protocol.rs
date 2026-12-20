@@ -429,3 +429,34 @@ pub enum RpcResponse {
         message: String,
     },
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verification_contract_survives_wire_roundtrip() {
+        let mut contract = VerificationContract::create(
+            "video_continuation",
+            "rgb32",
+            serde_json::json!({"input": 0.12}),
+            "poi-video-continuation-v0.1",
+            16_384,
+            1.0,
+            5000.0,
+            6.0,
+        );
+        let timestamp = 1_798_000_000_f64.to_bits();
+        for offset in 0..1024 {
+            contract.expires_at = f64::from_bits(timestamp + offset);
+            let request = RpcRequest::SolveTask { contract: contract.clone() };
+            let bytes = serde_json::to_vec(&request).unwrap();
+            let RpcRequest::SolveTask { contract: received } =
+                serde_json::from_slice::<RpcRequest>(&bytes).unwrap()
+            else {
+                panic!("expected SolveTask after deserializing");
+            };
+            assert_eq!(received.digest(), contract.digest());
+        }
+    }
+}

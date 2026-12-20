@@ -40,3 +40,9 @@ cargo run --release --manifest-path rust/prism-node/Cargo.toml -- analyze --in-d
 cargo test --manifest-path rust/prism-node/Cargo.toml
 cargo run --release --manifest-path rust/prism-node/Cargo.toml -- local-cluster --nodes 7 --queries 10000 --out-dir ./kr5_local_10k
 ```
+
+## Local AI specialists and capacity comparison
+
+See [the PoI field trial runbook](../../docs/POI_FIELD_TRIAL.md) for running
+model-backed peers, onboarding independent operators, and comparing solo,
+replica and diverse specialist cohorts under matched budgets.
