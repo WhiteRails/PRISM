@@ -96,10 +96,10 @@ def run_section_6_2_falsification() -> None:
     ]
     for title, kwargs in regimes:
         print(f"--- {title} ---")
-        for policy in ("random", "latency", "poi_section3"):
+        for policy in ("random", "latency", "poi_section3", "poi_domain_fallback"):
             r = run_falsification_experiment(policy=policy, n_tasks=800, seed=2026, **kwargs)
             print(
-                f"  {policy:13s} | success={100*r['on_time_verified_success']:5.1f}% "
+                f"  {policy:20s} | success={100*r['on_time_verified_success']:5.1f}% "
                 f"| p95={r['p95_latency_ms']:6.1f} ms "
                 f"| bytes/succ={r['bytes_per_success']:9.0f} "
                 f"| top_op_share={100*r['top_operator_share']:5.1f}%"

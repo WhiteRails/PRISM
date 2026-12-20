@@ -230,3 +230,31 @@ def test_section_6_2_falsification_poi_beats_random_and_latency():
     assert r_poi["on_time_verified_success"] > r_rand["on_time_verified_success"] + 0.15
     assert r_poi["on_time_verified_success"] > r_lat["on_time_verified_success"] + 0.30
     assert r_poi["bytes_per_success"] < r_rand["bytes_per_success"]
+
+
+def test_domain_fallback_prior_improves_novel_tasks_and_preserves_newcomers():
+    sel = PoISpecialistSelector(window_size=100, explore_rate=0.10, use_domain_fallback=True, seed=11)
+    # Newcomer with zero domain history gets exact neutral 0.5 prior
+    assert sel.score("geometry", "novel_99", "k_newcomer") == pytest.approx(0.5)
+
+    # Known hostile key in domain gets deprioritized on a brand-new unseen difficulty bucket
+    for _ in range(8):
+        sel.record_outcome("geometry", "standard", "k_hostile", False, 30.0, 260.0, 0.05, 1.0)
+        sel.record_outcome("geometry", "standard", "k_honest", True, 80.0, 260.0, 0.20, 1.0)
+    assert sel.score("geometry", "novel_99", "k_honest") > sel.score("geometry", "novel_99", "k_newcomer")
+    assert sel.score("geometry", "novel_99", "k_newcomer") > sel.score("geometry", "novel_99", "k_hostile")
+
+    # Paired novel-tasks benchmark (seed=2026, n_tasks=800, 100% novel, 40% hostile)
+    r_rand = run_falsification_experiment(
+        "random", n_tasks=800, hostile_fraction=0.40, churn_rate=0.05, novel_task_fraction=1.0, seed=2026
+    )
+    r_base = run_falsification_experiment(
+        "poi_section3", n_tasks=800, hostile_fraction=0.40, churn_rate=0.05, novel_task_fraction=1.0, seed=2026
+    )
+    r_fb = run_falsification_experiment(
+        "poi_domain_fallback", n_tasks=800, hostile_fraction=0.40, churn_rate=0.05, novel_task_fraction=1.0, seed=2026
+    )
+    assert r_fb["on_time_verified_success"] > r_base["on_time_verified_success"] + 0.08
+    assert r_fb["on_time_verified_success"] > r_rand["on_time_verified_success"] + 0.05
+    assert r_fb["bytes_per_success"] < r_rand["bytes_per_success"]
+

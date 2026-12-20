@@ -489,6 +489,10 @@ class PoISpecialistSelector:
       - Scores each key with S = (successes + 1) / (attempts + 2) - 0.10 * L - 0.05 * C
       - Reserves 10% of assignments for exploring limited-history keys,
         with an aggregate cap independent of the number of Sybil keys.
+      - Optional hierarchical domain fallback prior (`use_domain_fallback=True`):
+        when a fine `(domain, difficulty)` bucket is empty or sparse, shrinks toward
+        the key's domain-level history with bounded pseudo-count `prior_strength`,
+        preserving Section 3.1 behavior for newcomers (`n_dom == 0`) and high-count buckets.
     """
 
     def __init__(
@@ -496,15 +500,21 @@ class PoISpecialistSelector:
         window_size: int = 100,
         explore_rate: float = 0.10,
         limited_history_threshold: int = 5,
+        use_domain_fallback: bool = False,
+        prior_strength: float = 6.0,
         seed: int = 42,
     ):
         self.window_size = window_size
         self.explore_rate = explore_rate
         self.limited_history_threshold = limited_history_threshold
+        self.use_domain_fallback = use_domain_fallback
+        self.prior_strength = prior_strength
         self.rng = np.random.default_rng(seed)
 
         # (domain, difficulty) -> key_id -> deque[AttemptRecord]
         self.history: Dict[Tuple[str, str], Dict[str, Deque[AttemptRecord]]] = {}
+        # Coarse domain-level history for optional hierarchical fallback
+        self.domain_history: Dict[str, Dict[str, Deque[AttemptRecord]]] = {}
         self.total_assignments: Dict[Tuple[str, str], int] = {}
         self.explore_assignments: Dict[Tuple[str, str], int] = {}
 
@@ -519,23 +529,56 @@ class PoISpecialistSelector:
         cost: float,
         max_cost: float,
     ) -> None:
+        norm_l = float(np.clip(latency_ms / max(deadline_ms, 1e-6), 0.0, 1.0))
+        norm_c = float(np.clip(cost / max(max_cost, 1e-6), 0.0, 1.0))
+        rec = AttemptRecord(success=bool(success), norm_latency=norm_l, norm_cost=norm_c)
+
         group = (domain, difficulty)
         bucket = self.history.setdefault(group, {})
         dq = bucket.setdefault(key_id, deque(maxlen=self.window_size))
-        norm_l = float(np.clip(latency_ms / max(deadline_ms, 1e-6), 0.0, 1.0))
-        norm_c = float(np.clip(cost / max(max_cost, 1e-6), 0.0, 1.0))
-        dq.append(AttemptRecord(success=bool(success), norm_latency=norm_l, norm_cost=norm_c))
+        dq.append(rec)
+
+        dom_bucket = self.domain_history.setdefault(domain, {})
+        dom_dq = dom_bucket.setdefault(key_id, deque(maxlen=self.window_size))
+        dom_dq.append(rec)
 
     def score(self, domain: str, difficulty: str, key_id: str) -> float:
-        """Exact Section 3.1 heuristic: S = (successes + 1) / (attempts + 2) - 0.10*L - 0.05*C."""
+        """
+        Section 3.1 heuristic: S = (successes + 1) / (attempts + 2) - 0.10*L - 0.05*C.
+        With `use_domain_fallback=True`, blends fine-bucket counts with a bounded
+        domain-level empirical-Bayes prior when domain history exists.
+        """
         dq = self.history.get((domain, difficulty), {}).get(key_id)
-        if not dq:
-            return 0.5  # (0 + 1) / (0 + 2) with zero observed latency/cost penalty
-        attempts = len(dq)
-        successes = sum(1 for r in dq if r.success)
-        mean_l = sum(r.norm_latency for r in dq) / attempts
-        mean_c = sum(r.norm_cost for r in dq) / attempts
-        return (successes + 1.0) / (attempts + 2.0) - 0.10 * mean_l - 0.05 * mean_c
+        n_fine = len(dq) if dq else 0
+        s_fine = sum(1 for r in dq if r.success) if dq else 0
+        sum_l_fine = sum(r.norm_latency for r in dq) if dq else 0.0
+        sum_c_fine = sum(r.norm_cost for r in dq) if dq else 0.0
+
+        if not self.use_domain_fallback:
+            if n_fine == 0:
+                return 0.5
+            mean_l = sum_l_fine / n_fine
+            mean_c = sum_c_fine / n_fine
+            return (s_fine + 1.0) / (n_fine + 2.0) - 0.10 * mean_l - 0.05 * mean_c
+
+        dom_dq = self.domain_history.get(domain, {}).get(key_id)
+        n_dom = len(dom_dq) if dom_dq else 0
+        if n_dom == 0:
+            if n_fine == 0:
+                return 0.5
+            return (s_fine + 1.0) / (n_fine + 2.0) - 0.10 * (sum_l_fine / n_fine) - 0.05 * (sum_c_fine / n_fine)
+
+        s_dom = sum(1 for r in dom_dq if r.success)
+        p_dom = (s_dom + 1.0) / (n_dom + 2.0)
+        mean_l_dom = sum(r.norm_latency for r in dom_dq) / n_dom
+        mean_c_dom = sum(r.norm_cost for r in dom_dq) / n_dom
+
+        m_prior = min(self.prior_strength, float(n_dom))
+        eff_n = n_fine + m_prior
+        eff_s = s_fine + m_prior * p_dom
+        mean_l = (sum_l_fine + m_prior * mean_l_dom) / eff_n
+        mean_c = (sum_c_fine + m_prior * mean_c_dom) / eff_n
+        return (eff_s + 1.0) / (eff_n + 2.0) - 0.10 * mean_l - 0.05 * mean_c
 
     def select(
         self,
@@ -551,13 +594,22 @@ class PoISpecialistSelector:
         """
         if not candidate_keys:
             return [], False
-        group = (domain, difficulty)
+        group = (domain, "*" if self.use_domain_fallback else difficulty)
         total = self.total_assignments.get(group, 0) + 1
         explored = self.explore_assignments.get(group, 0)
         self.total_assignments[group] = total
 
-        bucket = self.history.get(group, {})
-        limited = [k for k in candidate_keys if len(bucket.get(k, ())) < self.limited_history_threshold]
+        bucket = self.history.get((domain, difficulty), {})
+        dom_bucket = self.domain_history.get(domain, {})
+        if self.use_domain_fallback:
+            limited = [
+                k
+                for k in candidate_keys
+                if len(bucket.get(k, ())) < self.limited_history_threshold
+                and len(dom_bucket.get(k, ())) < self.limited_history_threshold
+            ]
+        else:
+            limited = [k for k in candidate_keys if len(bucket.get(k, ())) < self.limited_history_threshold]
 
         # Enforce aggregate cap <= explore_rate independent of len(limited) (Sybil defense)
         can_explore = bool(limited) and (explored / total) < self.explore_rate

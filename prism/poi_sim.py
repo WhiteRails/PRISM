@@ -235,6 +235,7 @@ def run_falsification_experiment(
       - `random`: uniform random selection from active candidates
       - `latency`: chooses peer with lowest advertised/observed latency
       - `poi_section3`: PoISpecialistSelector (Laplace S + 10% Sybil-capped exploration)
+      - `poi_domain_fallback`: PoISpecialistSelector with hierarchical domain fallback prior
 
     Measures:
       - on_time_verified_success
@@ -242,7 +243,7 @@ def run_falsification_experiment(
       - bytes_per_success
       - top_operator_share (traffic share of busiest known operator)
     """
-    if policy not in ("random", "latency", "poi_section3"):
+    if policy not in ("random", "latency", "poi_section3", "poi_domain_fallback"):
         raise ValueError(f"Unknown policy: {policy}")
 
     rng = np.random.default_rng(seed)
@@ -250,7 +251,12 @@ def run_falsification_experiment(
     pool = _build_specialist_pool(rng, n_specialists, domains, hostile_fraction)
     by_id = {s.key_id: s for s in pool}
 
-    selector = PoISpecialistSelector(window_size=100, explore_rate=0.10, seed=seed)
+    selector = PoISpecialistSelector(
+        window_size=100,
+        explore_rate=0.10,
+        use_domain_fallback=(policy == "poi_domain_fallback"),
+        seed=seed,
+    )
     observed_lat: Dict[str, float] = {s.key_id: s.advertised_latency_ms for s in pool}
 
     # Demand distribution over domains controlled by demand_concentration
@@ -319,7 +325,7 @@ def run_falsification_experiment(
         acc1, lat1, b1, c1 = _attempt(k1, deadline_ms)
         total_bytes += b1
         observed_lat[k1] = 0.8 * observed_lat[k1] + 0.2 * lat1
-        if policy == "poi_section3":
+        if policy in ("poi_section3", "poi_domain_fallback"):
             selector.record_outcome(domain, difficulty, k1, acc1, lat1, deadline_ms, c1, max_cost)
 
         final_acc = acc1
@@ -334,7 +340,7 @@ def run_falsification_experiment(
             acc2, lat2, b2, c2 = _attempt(k2, rem_ms)
             total_bytes += b2
             observed_lat[k2] = 0.8 * observed_lat[k2] + 0.2 * lat2
-            if policy == "poi_section3":
+            if policy in ("poi_section3", "poi_domain_fallback"):
                 selector.record_outcome(domain, difficulty, k2, acc2, lat2, deadline_ms, c2, max_cost)
             final_acc = acc2
             final_lat = min(deadline_ms, lat1 + lat2)
