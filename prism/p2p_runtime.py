@@ -119,9 +119,20 @@ class AsyncPrismMesh:
 
         self.live_migrations = 0
 
-    async def migrate_holon_live(self, from_machine: int, to_machine: int, holon_id: str) -> bool:
-        """Serialize holon weights on source node and replicate onto target node asynchronously."""
+    async def migrate_holon_live(
+        self,
+        from_machine: int,
+        to_machine: int,
+        holon_id: str,
+        evict_source: bool = False,
+    ) -> bool:
+        """Serialize holon weights on source node and replicate (or evacuate) onto target node asynchronously."""
         if holon_id in self.nodes[to_machine].hosted_holons:
+            if evict_source and from_machine != to_machine:
+                self.nodes[from_machine].hosted_holons.pop(holon_id, None)
+                self.net_model.net.replicas[holon_id].discard(from_machine)
+                if self.net_model.holons[holon_id].machine_id == from_machine:
+                    self.net_model.holons[holon_id].machine_id = to_machine
             return False
         src_holon = self.nodes[from_machine].hosted_holons[holon_id]
         blob = src_holon.export_weights()
@@ -133,6 +144,11 @@ class AsyncPrismMesh:
             anchored=src_holon.anchored,
         )
         self.net_model.net.replicas[holon_id].add(to_machine)
+        if evict_source and from_machine != to_machine:
+            self.nodes[from_machine].hosted_holons.pop(holon_id, None)
+            self.net_model.net.replicas[holon_id].discard(from_machine)
+            if self.net_model.holons[holon_id].machine_id == from_machine:
+                self.net_model.holons[holon_id].machine_id = to_machine
         self.live_migrations += 1
         return True
 
@@ -162,6 +178,12 @@ class AsyncPrismMesh:
                 "early_exit": True,
                 "nodes_visited": 1,
                 "timed_out_branches": 0,
+                "timeouts_l1": 0,
+                "timeouts_l2": 0,
+                "rejected_patches_l1": 0,
+                "rejected_patches_l2": 0,
+                "rejected_patches": 0,
+                "timeout_affected": False,
                 "wall_ms": (time.perf_counter() - t0) * 1000.0,
             }
 
@@ -172,10 +194,18 @@ class AsyncPrismMesh:
                 "early_exit": True,
                 "nodes_visited": 1,
                 "timed_out_branches": 0,
+                "timeouts_l1": 0,
+                "timeouts_l2": 0,
+                "rejected_patches_l1": 0,
+                "rejected_patches_l2": 0,
+                "rejected_patches": 0,
+                "timeout_affected": False,
                 "wall_ms": (time.perf_counter() - t0) * 1000.0,
             }
 
-        async def _query_branch(band_idx: int) -> Tuple[int, Optional[Tuple[int, int]], Optional[np.ndarray]]:
+        async def _query_branch(
+            band_idx: int,
+        ) -> Tuple[int, Optional[Tuple[int, int]], Optional[np.ndarray], int, int, int, int]:
             s_b, e_b = self.net_model.prism.slices[band_idx]
             b_vec = np.zeros(self.net_model.dim)
             b_vec[s_b:e_b] = np.abs(s_curr[s_b:e_b]) + 0.1
@@ -195,15 +225,17 @@ class AsyncPrismMesh:
                     timeout=stage_timeout_s,
                 )
             except asyncio.TimeoutError:
-                return band_idx, None, None
+                return band_idx, None, None, 1, 0, 0, 0
 
             sl = self.net_model.holons[chosen_id].band_slice
             assert sl is not None
             rep = root.children[chosen_id]["reputation"]
             if rep < 0.25 or np.linalg.norm(s_child[sl[0]:sl[1]]) >= 8.0:
-                return band_idx, sl, None
+                return band_idx, sl, None, 0, 0, 1, 0
 
             # Optional Level 2 parallel sub-refraction
+            t_l2 = 0
+            r_l2 = 0
             child_holon = target_node.hosted_holons[chosen_id]
             if (child_disagree > 0.04 or float(np.sum(child_surprise)) > tau_refract * 0.6) and child_holon.children:
                 sub_tasks = []
@@ -224,22 +256,33 @@ class AsyncPrismMesh:
                     )
                 sub_results = await asyncio.gather(*sub_tasks, return_exceptions=True)
                 for (scid, ssl), res in zip(sub_slices, sub_results):
+                    if isinstance(res, asyncio.TimeoutError):
+                        t_l2 += 1
+                        continue
                     if isinstance(res, Exception):
+                        r_l2 += 1
                         continue
                     s_sub, _, _ = res
                     if ssl is not None and child_holon.children[scid]["reputation"] >= 0.25:
                         s_child[ssl[0]:ssl[1]] = s_sub[ssl[0]:ssl[1]]
+                    else:
+                        r_l2 += 1
 
-            return band_idx, sl, s_child[sl[0]:sl[1]]
+            return band_idx, sl, s_child[sl[0]:sl[1]], 0, t_l2, 0, r_l2
 
         branch_results = await asyncio.gather(*[_query_branch(b) for b in active_bands])
         s_refined = s_curr.copy()
-        timed_out = 0
+        timeouts_l1 = 0
+        timeouts_l2 = 0
+        rejected_l1 = 0
+        rejected_l2 = 0
         responded = 0
-        for _, sl, patch in branch_results:
-            if sl is None or patch is None:
-                timed_out += 1
-            else:
+        for _, sl, patch, t_l1, t_l2, r_l1, r_l2 in branch_results:
+            timeouts_l1 += t_l1
+            timeouts_l2 += t_l2
+            rejected_l1 += r_l1
+            rejected_l2 += r_l2
+            if sl is not None and patch is not None:
                 responded += 1
                 s_refined[sl[0]:sl[1]] = patch
 
@@ -247,6 +290,12 @@ class AsyncPrismMesh:
             "s_pred": s_refined,
             "early_exit": False,
             "nodes_visited": 1 + responded,
-            "timed_out_branches": timed_out,
+            "timed_out_branches": timeouts_l1 + timeouts_l2,
+            "timeouts_l1": timeouts_l1,
+            "timeouts_l2": timeouts_l2,
+            "rejected_patches_l1": rejected_l1,
+            "rejected_patches_l2": rejected_l2,
+            "rejected_patches": rejected_l1 + rejected_l2,
+            "timeout_affected": bool(timeouts_l1 > 0 or timeouts_l2 > 0),
             "wall_ms": (time.perf_counter() - t0) * 1000.0,
         }
