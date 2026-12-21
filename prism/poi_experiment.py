@@ -1331,6 +1331,16 @@ async def run_async_crypto_shortest_path_benchmark(
 
                 for t in done:
                     kid, resp, _ = t.result()
+                    if accepted_kid is not None:
+                        # Sibling response arriving in the same concurrent wave after a winner was accepted.
+                        # Do not submit it to the task-level replay guard; count it separately.
+                        status_counts["sibling_after_accept"] = status_counts.get("sibling_after_accept", 0) + 1
+                        if scorer is not None:
+                            sib_verifier = PoIClientVerifier()
+                            sib_verdict = sib_verifier.evaluate(contract, resp, identities[kid].pub_bytes)
+                            sib_ok = sib_verdict.accepted and ((time.perf_counter() - t_start) * 1000.0 <= deadline_ms)
+                            scorer.record("shortest_path", kid, sib_ok)
+                        continue
                     bytes_used += resp.serialized_size_bytes()
                     elapsed_ms = (time.perf_counter() - t_start) * 1000.0
                     resp.latency_ms = elapsed_ms
@@ -1344,10 +1354,10 @@ async def run_async_crypto_shortest_path_benchmark(
                     ok = verdict.accepted and ((time.perf_counter() - t_start) * 1000.0 <= deadline_ms)
                     if scorer is not None:
                         scorer.record("shortest_path", kid, ok)
-                    if ok and accepted_kid is None:
+                    if ok:
                         accepted_kid = kid
                         accepted_ms = (time.perf_counter() - t_start) * 1000.0
-                    elif not ok:
+                    else:
                         saw_invalid = True
 
                 if accepted_kid is not None:

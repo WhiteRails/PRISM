@@ -187,5 +187,7 @@ def test_async_crypto_shortest_path_benchmark_concurrency_gt_1():
         assert vc["accepted"] > 0
         # Real cryptographic gating rejects forged signatures and suboptimal paths
         assert vc["rejected_signature"] + vc["rejected_verifier"] > 0
+        # Sibling responses from the same concurrent wave must not inflate rejected_replay
+        assert vc.get("rejected_replay", 0) == 0
     assert res["comparisons"]["online_vs_random"]["n_tasks"] == 36
 
