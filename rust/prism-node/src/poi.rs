@@ -513,12 +513,15 @@ pub struct SpecialistSelector {
     rng: StdRng,
     window_size: usize,
     exploration_cap: f64,
+    tie_band_epsilon: f64,
     total_assignments: u64,
     exploration_assignments: u64,
     /// Per-(domain, difficulty) -> peer key_id -> sliding window of last 100 attempts
     history: HashMap<(String, String), HashMap<String, VecDeque<AttemptRecord>>>,
     /// Observed EWMA latency in ms per peer key_id (for latency policy)
     ewma_latency_ms: HashMap<String, f64>,
+    /// Cumulative PoI selection assignments per operator_id for near-tie load balancing
+    operator_assignments: HashMap<String, u64>,
 }
 
 impl SpecialistSelector {
@@ -528,10 +531,12 @@ impl SpecialistSelector {
             rng: StdRng::seed_from_u64(seed),
             window_size: 100,
             exploration_cap: 0.10, // PoI Section 3.1 aggregate cap independent of key count
+            tie_band_epsilon: 0.15, // Balance load across distinct operators within 0.15 of top score (prevents Beta(1,1) lock-in of 5/5+ honest peers)
             total_assignments: 0,
             exploration_assignments: 0,
             history: HashMap::new(),
             ewma_latency_ms: HashMap::new(),
+            operator_assignments: HashMap::new(),
         }
     }
 
@@ -655,16 +660,42 @@ impl SpecialistSelector {
                     let pick_pos = limited_indices[self.rng.gen_range(0..limited_indices.len())];
                     let (_, _, _, chosen) = scored.remove(pick_pos);
                     self.exploration_assignments += 1;
+                    *self
+                        .operator_assignments
+                        .entry(chosen.operator_id.clone())
+                        .or_insert(0) += 1;
                     result.push(chosen);
                 }
 
-                // Rank remaining candidates by PoI score descending
+                // Rank remaining candidates by PoI score descending, then balance near-ties across operators
                 scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.2.total_cmp(&b.2)));
-                for (_, _, _, p) in scored {
-                    if result.len() >= max_picks {
-                        break;
-                    }
-                    result.push(p);
+                while result.len() < max_picks && !scored.is_empty() {
+                    let top_s = scored[0].0;
+                    let pick_pos = scored
+                        .iter()
+                        .enumerate()
+                        .take_while(|(_, (s, _, _, _))| (top_s - *s) <= self.tie_band_epsilon)
+                        .min_by(|(_, (_, _, tie_a, peer_a)), (_, (_, _, tie_b, peer_b))| {
+                            let load_a = self
+                                .operator_assignments
+                                .get(&peer_a.operator_id)
+                                .copied()
+                                .unwrap_or(0);
+                            let load_b = self
+                                .operator_assignments
+                                .get(&peer_b.operator_id)
+                                .copied()
+                                .unwrap_or(0);
+                            load_a.cmp(&load_b).then_with(|| tie_a.total_cmp(tie_b))
+                        })
+                        .map(|(idx, _)| idx)
+                        .unwrap_or(0);
+                    let (_, _, _, chosen) = scored.remove(pick_pos);
+                    *self
+                        .operator_assignments
+                        .entry(chosen.operator_id.clone())
+                        .or_insert(0) += 1;
+                    result.push(chosen);
                 }
                 result
             }
@@ -783,5 +814,39 @@ mod tests {
         let (s90, _) = sel.poi_score("shortest_path", "medium", "k_90");
         let (s3, _) = sel.poi_score("shortest_path", "medium", "k_3");
         assert!(s90 > s3, "90/100 ({s90}) should score higher than 3/3 ({s3})");
+    }
+
+    #[test]
+    fn test_poi_tie_band_balances_honest_operators_and_excludes_hostile() {
+        let mut sel = SpecialistSelector::new(SelectionPolicy::Poi, 42);
+        let mk = |key_id: &str, operator_id: &str| PeerEndpoint {
+            node_id_hex: key_id.to_string(),
+            key_id: key_id.to_string(),
+            pub_key_hex: String::new(),
+            addr: "127.0.0.1:0".to_string(),
+            operator_id: operator_id.to_string(),
+            network_group: "net_a".to_string(),
+            relay_addr: None,
+        };
+        let candidates = vec![
+            mk("h1", "op_honest_1"),
+            mk("h2", "op_honest_2"),
+            mk("bad", "op_hostile"),
+        ];
+        // Both honest peers are high-quality (within tie_band_epsilon), h1 slightly faster.
+        for _ in 0..30 {
+            sel.record_outcome("shortest_path", "medium", "h1", true, 5.0, 100.0, 0.1, 1.0);
+            sel.record_outcome("shortest_path", "medium", "h2", true, 12.0, 100.0, 0.1, 1.0);
+            sel.record_outcome("shortest_path", "medium", "bad", false, 4.0, 100.0, 0.1, 1.0);
+        }
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for _ in 0..100 {
+            let picks = sel.select_ordered("shortest_path", "medium", &candidates, 1);
+            *counts.entry(picks[0].operator_id.clone()).or_insert(0) += 1;
+        }
+        assert_eq!(counts.get("op_hostile").copied().unwrap_or(0), 0);
+        let c1 = counts.get("op_honest_1").copied().unwrap_or(0);
+        let c2 = counts.get("op_honest_2").copied().unwrap_or(0);
+        assert!(c1 >= 40 && c2 >= 40, "expected balanced load across honest ops, got h1={c1}, h2={c2}");
     }
 }
