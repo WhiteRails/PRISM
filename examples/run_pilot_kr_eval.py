@@ -1,8 +1,10 @@
-"""Reproducible evaluation harness for PRISM Pilot Key Results (KR1, KR2, KR3).
+"""Reproducible evaluation harness for PRISM Pilot Key Results (KR1, KR2, KR3) + H1/H2 extensions.
 
 Run:
     PYTHONPATH=. python3 examples/run_pilot_kr_eval.py
     PYTHONPATH=. python3 examples/run_pilot_kr_eval.py --json
+    PYTHONPATH=. python3 examples/run_pilot_kr_eval.py --extended
+    PYTHONPATH=. python3 examples/run_pilot_kr_eval.py --extended --json
 """
 
 from __future__ import annotations
@@ -12,10 +14,18 @@ import asyncio
 import json
 import platform
 import time
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from prism import AsyncPrismMesh, FractalJEPANetwork, generate_sample
+
+DEFAULT_MULTISEED_TRIPLETS: Tuple[Tuple[int, int, int], ...] = (
+    (42, 2026, 3030),
+    (101, 2027, 3031),
+    (202, 2028, 3032),
+    (303, 2029, 3033),
+    (404, 2030, 3034),
+)
 
 
 def build_trained_network(
@@ -265,7 +275,240 @@ async def evaluate_kr3_async_mesh(
     }
 
 
-def run_all_pilot_krs() -> dict:
+def evaluate_h1_multiseed_gating(
+    seed_triplets: Sequence[Tuple[int, int, int]] = DEFAULT_MULTISEED_TRIPLETS,
+    train_steps: int = 1000,
+    n_per_complexity: int = 60,
+) -> dict:
+    """
+    H1 (KR2 follow-up): Multi-seed diagnosis & evaluation of blind refraction gating on `complex`.
+    Compares:
+      - `baseline_ref_014`: default `tau_stop=0.25, tau_refract=0.14`
+      - `uniform_ref_008`: uniform lower threshold `tau_stop=0.25, tau_refract=0.08`
+      - `epistemic_top2`: `tau_stop=0.25, tau_refract=0.14` + top-2 band refraction when
+        `total_epistemic >= 0.45` and 2nd band predicted surprise `>= 0.05`.
+    """
+    arms = {
+        "baseline_ref_014": {"tau_stop": 0.25, "tau_refract": 0.14, "multi_band_epistemic_tau": None, "min_second_band_surprise": 0.05},
+        "uniform_ref_008": {"tau_stop": 0.25, "tau_refract": 0.08, "multi_band_epistemic_tau": None, "min_second_band_surprise": 0.05},
+        "epistemic_top2": {"tau_stop": 0.25, "tau_refract": 0.14, "multi_band_epistemic_tau": 0.45, "min_second_band_surprise": 0.05},
+    }
+    prepared = []
+    for ns, ts, es in seed_triplets:
+        net, _ = build_trained_network(
+            net_seed=ns, train_seed=ts, train_steps=train_steps, enable_hebbian_migration=True
+        )
+        dataset = generate_paired_dataset(net, eval_seed=es, n_per_complexity=n_per_complexity)
+        prepared.append(((ns, ts, es), net, dataset))
+
+    # Diagnose root cause of baseline complex regressions across all seeds
+    missed_l1_total = 0
+    l2_only_total = 0
+    reg_total = 0
+    for _, net, dataset in prepared:
+        root = net.holons["H0_root"]
+        for s_in, s_true in dataset["complex"]:
+            root.intent_router.last_route = np.zeros(net.dim)
+            rb = net.infer(s_in, s_true, train_local=False, tau_stop=0.25, tau_refract=0.14)
+            root.intent_router.last_route = np.zeros(net.dim)
+            ra = net.infer(s_in, s_true, train_local=False, tau_stop=-1.0, tau_refract=-1.0)
+            if rb["energy"] - ra["energy"] > 1e-6:
+                reg_total += 1
+                true_band_e = [
+                    float(np.sum((s_true[s:e] - rb["s_root"][s:e]) ** 2))
+                    for (s, e) in net.prism.slices
+                ]
+                excited = [b for b, val in enumerate(true_band_e) if val > 0.15]
+                if any(b not in rb["active_bands"] for b in excited):
+                    missed_l1_total += 1
+                else:
+                    l2_only_total += 1
+
+    arm_summaries: Dict[str, dict] = {}
+    for arm_name, cfg in arms.items():
+        comp_out: Dict[str, dict] = {}
+        for comp in ("simple", "medium", "complex"):
+            per_seed = []
+            for (ns, ts, es), net, dataset in prepared:
+                root = net.holons["H0_root"]
+                eb_l, ea_l, de_l, nb_l, rtt_l = [], [], [], [], []
+                regs = 0
+                for s_in, s_true in dataset[comp]:
+                    root.intent_router.last_route = np.zeros(net.dim)
+                    rb = net.infer(
+                        s_in,
+                        s_true,
+                        train_local=False,
+                        tau_stop=cfg["tau_stop"],
+                        tau_refract=cfg["tau_refract"],
+                        multi_band_epistemic_tau=cfg["multi_band_epistemic_tau"],
+                        min_second_band_surprise=cfg["min_second_band_surprise"],
+                    )
+                    root.intent_router.last_route = np.zeros(net.dim)
+                    ra = net.infer(s_in, s_true, train_local=False, tau_stop=-1.0, tau_refract=-1.0)
+                    diff = rb["energy"] - ra["energy"]
+                    eb_l.append(rb["energy"])
+                    ea_l.append(ra["energy"])
+                    de_l.append(diff)
+                    nb_l.append(rb["nodes_visited"])
+                    rtt_l.append(rb["rtt_ms"])
+                    if diff > 1e-6:
+                        regs += 1
+                per_seed.append(
+                    {
+                        "seeds": [ns, ts, es],
+                        "blind_energy_mean": float(np.mean(eb_l)),
+                        "always_energy_mean": float(np.mean(ea_l)),
+                        "paired_delta_energy_mean": float(np.mean(de_l)),
+                        "paired_delta_energy_max": float(np.max(de_l)),
+                        "regressions": regs,
+                        "blind_nodes_mean": float(np.mean(nb_l)),
+                        "blind_rtt_ms_mean": float(np.mean(rtt_l)),
+                    }
+                )
+            deltas = [row["paired_delta_energy_mean"] for row in per_seed]
+            comp_out[comp] = {
+                "n_seeds": len(per_seed),
+                "total_pairs": len(per_seed) * n_per_complexity,
+                "blind_energy_mean": float(np.mean([r["blind_energy_mean"] for r in per_seed])),
+                "always_energy_mean": float(np.mean([r["always_energy_mean"] for r in per_seed])),
+                "paired_delta_energy_mean": float(np.mean(deltas)),
+                "paired_delta_energy_std": float(np.std(deltas)),
+                "paired_delta_energy_worst_pair": float(max(r["paired_delta_energy_max"] for r in per_seed)),
+                "regressions_per_60_mean": float(np.mean([r["regressions"] for r in per_seed])),
+                "regressions_total": int(sum(r["regressions"] for r in per_seed)),
+                "blind_nodes_mean": float(np.mean([r["blind_nodes_mean"] for r in per_seed])),
+                "blind_rtt_ms_mean": float(np.mean([r["blind_rtt_ms_mean"] for r in per_seed])),
+                "per_seed": per_seed,
+            }
+        arm_summaries[arm_name] = comp_out
+
+    return {
+        "seed_triplets": [list(t) for t in seed_triplets],
+        "n_per_complexity": n_per_complexity,
+        "diagnosis_complex_baseline": {
+            "total_regressions": reg_total,
+            "total_complex_pairs": len(seed_triplets) * n_per_complexity,
+            "missed_l1_band_regressions": missed_l1_total,
+            "l2_subband_only_regressions": l2_only_total,
+        },
+        "arms": arm_summaries,
+    }
+
+
+async def evaluate_h2_online_migration(
+    net_seed: int = 42,
+    train_seed: int = 2026,
+    eval_seed: int = 3030,
+    train_steps: int = 1000,
+    n_rounds: int = 30,
+    warmup_rounds: int = 10,
+    straggler_machine: int = 2,
+    straggler_delay_s: float = 0.12,
+    rtt_scale: float = 0.05,
+    stage_timeout_s: float = 0.04,
+) -> dict:
+    """
+    H2 (KR3 follow-up): Online demand-driven straggler evacuation during active interleaved traffic,
+    without oracle knowledge of `straggler_machine`, plus a 1-round transient glitch churn test.
+    """
+    async def _run_online_stream(
+        online_evac: bool,
+        streak: int,
+        transient_single_query_only: bool = False,
+    ) -> dict:
+        net, _ = build_trained_network(
+            net_seed=net_seed,
+            train_seed=train_seed,
+            train_steps=train_steps,
+            enable_hebbian_migration=False,
+        )
+        dataset = generate_paired_dataset(net, eval_seed=eval_seed, n_per_complexity=n_rounds)
+        mesh = AsyncPrismMesh(
+            net,
+            rtt_scale=rtt_scale,
+            straggler_machine=straggler_machine,
+            straggler_delay_s=straggler_delay_s,
+            online_evac=online_evac,
+            evac_timeout_streak=streak,
+            evac_cooldown_queries=5,
+        )
+        root_h = mesh.nodes[0].hosted_holons["H0_root"]
+        per_comp: Dict[str, List[dict]] = {c: [] for c in ("simple", "medium", "complex")}
+
+        for r_idx in range(n_rounds):
+            for comp in ("simple", "medium", "complex"):
+                if transient_single_query_only:
+                    # Inject a single-query transient latency spike on the first complex query only
+                    mesh.nodes[straggler_machine].straggler_delay_s = (
+                        straggler_delay_s if (r_idx == 0 and comp == "complex") else 0.0
+                    )
+                s_in, s_true = dataset[comp][r_idx]
+                root_h.intent_router.last_route = np.zeros(net.dim)
+                res = await mesh.infer_async(s_in, stage_timeout_s=stage_timeout_s)
+                res["energy"] = float(np.sum((s_true - res["s_pred"]) ** 2))
+                per_comp[comp].append(res)
+
+        summary_by_comp: Dict[str, dict] = {}
+        for comp, rows in per_comp.items():
+            warm = rows[:warmup_rounds]
+            steady = rows[warmup_rounds:]
+            summary_by_comp[comp] = {
+                "n": len(rows),
+                "wall_ms_mean": float(np.mean([r["wall_ms"] for r in rows])),
+                "wall_ms_p95": float(np.percentile([r["wall_ms"] for r in rows], 95)),
+                "timeouts_l1_total": int(sum(r["timeouts_l1"] for r in rows)),
+                "timeouts_l2_total": int(sum(r["timeouts_l2"] for r in rows)),
+                "timeouts_total": int(sum(r["timed_out_branches"] for r in rows)),
+                "rejected_patches_total": int(sum(r["rejected_patches"] for r in rows)),
+                "affected_queries": int(sum(1 for r in rows if r["timeout_affected"])),
+                "energy_final_mean": float(np.mean([r["energy"] for r in rows])),
+                "warmup_affected_queries": int(sum(1 for r in warm if r["timeout_affected"])),
+                "warmup_n": len(warm),
+                "steady_affected_queries": int(sum(1 for r in steady if r["timeout_affected"])),
+                "steady_n": len(steady),
+                "steady_wall_ms_mean": float(np.mean([r["wall_ms"] for r in steady])) if steady else 0.0,
+                "steady_wall_ms_p95": float(np.percentile([r["wall_ms"] for r in steady], 95)) if steady else 0.0,
+                "steady_energy_final_mean": float(np.mean([r["energy"] for r in steady])) if steady else 0.0,
+            }
+
+        return {
+            "live_migrations_triggered": mesh.live_migrations,
+            "inband_migration_wall_ms": mesh.online_migration_wall_ms,
+            "migration_events": mesh.online_migration_events,
+            "scenarios": summary_by_comp,
+        }
+
+    disabled = await _run_online_stream(online_evac=False, streak=1)
+    online_s1 = await _run_online_stream(online_evac=True, streak=1)
+    online_s2 = await _run_online_stream(online_evac=True, streak=2)
+    transient_s1 = await _run_online_stream(online_evac=True, streak=1, transient_single_query_only=True)
+    transient_s2 = await _run_online_stream(online_evac=True, streak=2, transient_single_query_only=True)
+
+    return {
+        "config": {
+            "n_rounds": n_rounds,
+            "total_stream_queries": n_rounds * 3,
+            "warmup_rounds": warmup_rounds,
+            "steady_rounds": n_rounds - warmup_rounds,
+            "straggler_machine": straggler_machine,
+            "straggler_delay_s": straggler_delay_s,
+            "stage_timeout_s": stage_timeout_s,
+            "evac_cooldown_queries": 5,
+        },
+        "persistent_straggler": {
+            "online_disabled": disabled,
+            "online_streak_1": online_s1,
+            "online_streak_2_hysteresis": online_s2,
+        },
+        "transient_single_query_spike": {
+            "online_streak_1_migrations": transient_s1["live_migrations_triggered"],
+            "online_streak_2_hysteresis_migrations": transient_s2["live_migrations_triggered"],
+        },
+    }
+
+
+def run_all_pilot_krs(include_extended: bool = False) -> dict:
     t_total0 = time.perf_counter()
     net_hebb, train_s = build_trained_network(
         net_seed=42, train_seed=2026, train_steps=1000, enable_hebbian_migration=True
@@ -285,7 +528,7 @@ def run_all_pilot_krs() -> dict:
             stage_timeout_s=0.04,
         )
     )
-    return {
+    out = {
         "environment": {
             "python": platform.python_version(),
             "numpy": np.__version__,
@@ -299,14 +542,24 @@ def run_all_pilot_krs() -> dict:
         **kr12,
         "kr3_mesh_tradeoff": kr3,
     }
+    if include_extended:
+        out["h1_multiseed_gating"] = evaluate_h1_multiseed_gating()
+        out["h2_online_migration"] = asyncio.run(evaluate_h2_online_migration())
+        out["total_eval_seconds"] = time.perf_counter() - t_total0
+    return out
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="PRISM Pilot KR1-KR3 Reproducible Evaluation")
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON only")
+    parser.add_argument(
+        "--extended",
+        action="store_true",
+        help="Also run H1 multi-seed gating sweep and H2 online demand-driven migration evaluation",
+    )
     args = parser.parse_args()
 
-    report = run_all_pilot_krs()
+    report = run_all_pilot_krs(include_extended=args.extended)
     if args.json:
         print(json.dumps(report, indent=2))
         return
@@ -370,6 +623,42 @@ def main() -> None:
             f"(affected={e['affected_queries']:2d}/{e['n']}, rej={e['rejected_patches_total']}) "
             f"| E={e['energy_final_mean']:.4f}"
         )
+
+    if "h1_multiseed_gating" in report:
+        h1 = report["h1_multiseed_gating"]
+        diag = h1["diagnosis_complex_baseline"]
+        print(
+            f"\n--- H1: Multi-Seed KR2 Gating ({len(h1['seed_triplets'])} seed triplets, "
+            f"missed_L1={diag['missed_l1_band_regressions']}/{diag['total_regressions']} complex regressions) ---"
+        )
+        for arm_name, arm in h1["arms"].items():
+            c = arm["complex"]
+            s = arm["simple"]
+            print(
+                f"  [{arm_name:16s}] complex: E_blind={c['blind_energy_mean']:.4f} vs {c['always_energy_mean']:.4f} "
+                f"(delta={c['paired_delta_energy_mean']:+.4f}±{c['paired_delta_energy_std']:.4f}, "
+                f"regs={c['regressions_per_60_mean']:.1f}/60) | nodes={c['blind_nodes_mean']:.2f}/25 "
+                f"| RTT={c['blind_rtt_ms_mean']:.2f} ms | simple_regs={s['regressions_total']}"
+            )
+
+    if "h2_online_migration" in report:
+        h2 = report["h2_online_migration"]
+        p = h2["persistent_straggler"]
+        tr = h2["transient_single_query_spike"]
+        print(
+            f"\n--- H2: Online Demand-Driven Straggler Evacuation "
+            f"(90-query interleaved stream, transient spike migrations: s1={tr['online_streak_1_migrations']}, "
+            f"s2={tr['online_streak_2_hysteresis_migrations']}) ---"
+        )
+        for label, arm in p.items():
+            c = arm["scenarios"]["complex"]
+            print(
+                f"  [{label:26s}] migs={arm['live_migrations_triggered']} ({arm['inband_migration_wall_ms']:5.2f} ms) "
+                f"| complex wall={c['wall_ms_mean']:5.2f} ms (steady p95={c['steady_wall_ms_p95']:5.2f} ms) "
+                f"| affected={c['affected_queries']:2d}/{c['n']} "
+                f"(warmup {c['warmup_affected_queries']}/{c['warmup_n']} -> steady {c['steady_affected_queries']}/{c['steady_n']}) "
+                f"| E={c['energy_final_mean']:.4f} (steady {c['steady_energy_final_mean']:.4f})"
+            )
 
 
 if __name__ == "__main__":

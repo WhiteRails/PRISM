@@ -4,6 +4,8 @@ import asyncio
 
 from examples.run_pilot_kr_eval import (
     build_trained_network,
+    evaluate_h1_multiseed_gating,
+    evaluate_h2_online_migration,
     evaluate_kr1_and_kr2,
     evaluate_kr3_async_mesh,
     generate_paired_dataset,
@@ -93,3 +95,50 @@ def test_async_mesh_separates_rejected_patches_from_timeouts():
     assert res["timeouts_l2"] == 0
     assert res["timed_out_branches"] == 0
     assert res["timeout_affected"] is False
+
+
+def test_h1_epistemic_top2_gating_reduces_complex_regressions():
+    h1 = evaluate_h1_multiseed_gating(
+        seed_triplets=((42, 2026, 3030), (101, 2027, 3031)),
+        train_steps=700,
+        n_per_complexity=30,
+    )
+    base_c = h1["arms"]["baseline_ref_014"]["complex"]
+    top2_c = h1["arms"]["epistemic_top2"]["complex"]
+    top2_s = h1["arms"]["epistemic_top2"]["simple"]
+
+    assert h1["diagnosis_complex_baseline"]["missed_l1_band_regressions"] > 0
+    assert top2_c["blind_energy_mean"] < base_c["blind_energy_mean"]
+    assert top2_c["regressions_total"] <= base_c["regressions_total"]
+    assert top2_c["blind_nodes_mean"] < 5.0
+    assert top2_s["regressions_total"] == 0
+
+
+def test_h2_online_demand_driven_evacuation_and_hysteresis():
+    h2 = asyncio.run(
+        evaluate_h2_online_migration(
+            net_seed=42,
+            train_seed=2026,
+            eval_seed=3030,
+            train_steps=500,
+            n_rounds=18,
+            warmup_rounds=8,
+            straggler_machine=2,
+            straggler_delay_s=0.12,
+            rtt_scale=0.05,
+            stage_timeout_s=0.04,
+        )
+    )
+    dis = h2["persistent_straggler"]["online_disabled"]["scenarios"]["complex"]
+    s1 = h2["persistent_straggler"]["online_streak_1"]
+    s2 = h2["persistent_straggler"]["online_streak_2_hysteresis"]
+    tr = h2["transient_single_query_spike"]
+
+    assert dis["affected_queries"] > s1["scenarios"]["complex"]["affected_queries"]
+    assert s1["live_migrations_triggered"] > 0
+    assert s2["live_migrations_triggered"] > 0
+    assert s1["scenarios"]["complex"]["steady_affected_queries"] == 0
+    assert s2["scenarios"]["complex"]["steady_affected_queries"] == 0
+    # Hysteresis (streak=2) avoids unnecessary migration on a single transient glitch
+    assert tr["online_streak_2_hysteresis_migrations"] == 0
+    assert tr["online_streak_1_migrations"] >= 1

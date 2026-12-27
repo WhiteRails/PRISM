@@ -100,9 +100,24 @@ class AsyncPrismMesh:
         rtt_scale: float = 0.05,
         straggler_machine: Optional[int] = None,
         straggler_delay_s: float = 0.15,
+        online_evac: bool = False,
+        evac_timeout_streak: int = 1,
+        evac_cooldown_queries: int = 5,
     ):
         self.net_model = network
         self.rtt_scale = rtt_scale
+        self.online_evac = online_evac
+        self.evac_timeout_streak = max(1, int(evac_timeout_streak))
+        self.evac_cooldown_queries = max(0, int(evac_cooldown_queries))
+        self.query_clock = 0
+        self.holon_timeout_streak: Dict[Tuple[int, str], int] = {}
+        self.machine_timeout_events: Dict[int, int] = {
+            m: 0 for m in range(network.net.n_machines)
+        }
+        self.holon_last_migrated_query: Dict[str, int] = {}
+        self.online_migration_wall_ms = 0.0
+        self.online_migration_events: List[dict] = []
+
         self.nodes: Dict[int, MachineNode] = {}
         for m_id in range(network.net.n_machines):
             extra = straggler_delay_s if m_id == straggler_machine else 0.0
@@ -118,6 +133,70 @@ class AsyncPrismMesh:
                 self.nodes[m_id].install_replica(holon)
 
         self.live_migrations = 0
+
+    def _select_healthy_evacuation_peer(self, avoid_machine: int, caller_machine: int) -> int:
+        """Select a non-root peer other than `avoid_machine` using only observed timeout counts and RTT."""
+        root_m = self.net_model.holons["H0_root"].machine_id
+        candidates = [
+            m for m in range(self.net_model.net.n_machines)
+            if m not in (root_m, avoid_machine)
+        ]
+        if not candidates:
+            return root_m
+        candidates.sort(
+            key=lambda m: (
+                self.machine_timeout_events.get(m, 0),
+                float(self.net_model.net.rtt_matrix[caller_machine, m]),
+            )
+        )
+        return candidates[0]
+
+    async def _observe_rpc_outcome(
+        self,
+        machine_id: int,
+        holon_id: str,
+        caller_machine: int,
+        timed_out: bool,
+    ) -> float:
+        """Update per-(machine, holon) timeout streak and evacuate online when hysteresis/cooldown allow."""
+        key = (machine_id, holon_id)
+        if not timed_out:
+            self.holon_timeout_streak[key] = 0
+            return 0.0
+
+        self.machine_timeout_events[machine_id] = self.machine_timeout_events.get(machine_id, 0) + 1
+        streak = self.holon_timeout_streak.get(key, 0) + 1
+        self.holon_timeout_streak[key] = streak
+
+        if not self.online_evac or streak < self.evac_timeout_streak:
+            return 0.0
+        last_q = self.holon_last_migrated_query.get(holon_id, -10**9)
+        if (self.query_clock - last_q) < self.evac_cooldown_queries:
+            return 0.0
+        if machine_id not in self.net_model.net.replicas.get(holon_id, set()):
+            return 0.0
+
+        dest_m = self._select_healthy_evacuation_peer(
+            avoid_machine=machine_id,
+            caller_machine=caller_machine,
+        )
+        t_ev0 = time.perf_counter()
+        moved = await self.migrate_holon_live(machine_id, dest_m, holon_id, evict_source=True)
+        evac_ms = (time.perf_counter() - t_ev0) * 1000.0
+        self.online_migration_wall_ms += evac_ms
+        self.holon_timeout_streak[key] = 0
+        self.holon_last_migrated_query[holon_id] = self.query_clock
+        if moved:
+            self.online_migration_events.append(
+                {
+                    "query_clock": self.query_clock,
+                    "holon_id": holon_id,
+                    "from_machine": machine_id,
+                    "to_machine": dest_m,
+                    "migration_ms": evac_ms,
+                }
+            )
+        return evac_ms
 
     async def migrate_holon_live(
         self,
@@ -163,6 +242,7 @@ class AsyncPrismMesh:
         Asynchronous blind refraction:
         Fires all high-surprise bands concurrently via asyncio tasks with straggler timeouts.
         """
+        self.query_clock += 1
         t0 = time.perf_counter()
         root_node = self.nodes[self.net_model.holons["H0_root"].machine_id]
         root = root_node.hosted_holons["H0_root"]
@@ -184,6 +264,8 @@ class AsyncPrismMesh:
                 "rejected_patches_l2": 0,
                 "rejected_patches": 0,
                 "timeout_affected": False,
+                "online_migrations_triggered": 0,
+                "online_migration_ms": 0.0,
                 "wall_ms": (time.perf_counter() - t0) * 1000.0,
             }
 
@@ -200,8 +282,12 @@ class AsyncPrismMesh:
                 "rejected_patches_l2": 0,
                 "rejected_patches": 0,
                 "timeout_affected": False,
+                "online_migrations_triggered": 0,
+                "online_migration_ms": 0.0,
                 "wall_ms": (time.perf_counter() - t0) * 1000.0,
             }
+
+        rpc_outcomes: List[Tuple[int, str, int, bool]] = []
 
         async def _query_branch(
             band_idx: int,
@@ -224,7 +310,9 @@ class AsyncPrismMesh:
                     ),
                     timeout=stage_timeout_s,
                 )
+                rpc_outcomes.append((target_m, chosen_id, root_node.machine_id, False))
             except asyncio.TimeoutError:
+                rpc_outcomes.append((target_m, chosen_id, root_node.machine_id, True))
                 return band_idx, None, None, 1, 0, 0, 0
 
             sl = self.net_model.holons[chosen_id].band_slice
@@ -242,7 +330,7 @@ class AsyncPrismMesh:
                 sub_slices = []
                 for scid in list(child_holon.children.keys()):
                     srtt, sm = self.net_model.net.min_rtt(target_m, scid)
-                    sub_slices.append((scid, self.net_model.holons[scid].band_slice))
+                    sub_slices.append((scid, sm, self.net_model.holons[scid].band_slice))
                     sub_tasks.append(
                         asyncio.wait_for(
                             self.nodes[sm].handle_infer(
@@ -255,10 +343,12 @@ class AsyncPrismMesh:
                         )
                     )
                 sub_results = await asyncio.gather(*sub_tasks, return_exceptions=True)
-                for (scid, ssl), res in zip(sub_slices, sub_results):
+                for (scid, sm, ssl), res in zip(sub_slices, sub_results):
                     if isinstance(res, asyncio.TimeoutError):
                         t_l2 += 1
+                        rpc_outcomes.append((sm, scid, target_m, True))
                         continue
+                    rpc_outcomes.append((sm, scid, target_m, False))
                     if isinstance(res, Exception):
                         r_l2 += 1
                         continue
@@ -271,6 +361,11 @@ class AsyncPrismMesh:
             return band_idx, sl, s_child[sl[0]:sl[1]], 0, t_l2, 0, r_l2
 
         branch_results = await asyncio.gather(*[_query_branch(b) for b in active_bands])
+        migs_before = self.live_migrations
+        inband_mig_ms = 0.0
+        for m_id, hid, caller_m, timed_out in rpc_outcomes:
+            inband_mig_ms += await self._observe_rpc_outcome(m_id, hid, caller_m, timed_out)
+
         s_refined = s_curr.copy()
         timeouts_l1 = 0
         timeouts_l2 = 0
@@ -297,5 +392,7 @@ class AsyncPrismMesh:
             "rejected_patches_l2": rejected_l2,
             "rejected_patches": rejected_l1 + rejected_l2,
             "timeout_affected": bool(timeouts_l1 > 0 or timeouts_l2 > 0),
+            "online_migrations_triggered": self.live_migrations - migs_before,
+            "online_migration_ms": inband_mig_ms,
             "wall_ms": (time.perf_counter() - t0) * 1000.0,
         }
