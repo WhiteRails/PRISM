@@ -196,6 +196,8 @@ class FractalJEPANetwork:
         guarded: bool = False,
         guard_disagree_threshold: float = 0.08,
         guard_rep_threshold: float = 0.90,
+        multi_band_epistemic_tau: Optional[float] = None,
+        min_second_band_surprise: float = 0.05,
     ) -> dict:
         """
         Oracle-free inference: decides early-exit and refraction bands solely from
@@ -238,6 +240,16 @@ class FractalJEPANetwork:
 
         # Select only bands whose learned Surprise Critic exceeds threshold (or all if port drifted)
         active_bands = [b for b in range(self.n_bands) if pred_band_e[b] > tau_refract or port_drift > 0.2]
+        if (
+            multi_band_epistemic_tau is not None
+            and total_epistemic >= multi_band_epistemic_tau
+            and len(active_bands) < min(2, self.n_bands)
+        ):
+            for b in np.argsort(pred_band_e)[::-1][:2]:
+                b_idx = int(b)
+                if b_idx not in active_bands and float(pred_band_e[b_idx]) >= min_second_band_surprise:
+                    active_bands.append(b_idx)
+            active_bands.sort()
         if not active_bands:
             return {
                 "s_pred": s_curr,
@@ -513,6 +525,8 @@ class FractalJEPANetwork:
         train_local: bool = False,
         enable_hebbian_migration: bool = True,
         guarded: bool = False,
+        multi_band_epistemic_tau: Optional[float] = None,
+        min_second_band_surprise: float = 0.05,
     ) -> dict:
         """
         Unified entrypoint:
@@ -535,6 +549,8 @@ class FractalJEPANetwork:
             tau_refract=tau_refract,
             max_depth=max_depth,
             guarded=guarded,
+            multi_band_epistemic_tau=multi_band_epistemic_tau,
+            min_second_band_surprise=min_second_band_surprise,
         )
         if s_true is not None:
             res["energy_root"] = float(np.sum((s_true - res["s_root"]) ** 2))
